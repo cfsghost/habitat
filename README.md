@@ -10,7 +10,7 @@ Early development. See `docs/design.md` and `docs/implementation-plan.md`.
 Requires Go and Docker (Engine 26 or newer).
 
 ```sh
-make all            # builds bin/habitat (host CLI) and the habitat:dev image
+make all            # builds bin/habitat (host CLI), the habitat:dev image, and the habitat-base:dev image
 bin/habitat version # starts the Habitat container if needed and asks it for its version
 bin/habitat down    # stops and removes the container; the habitat-data volume is kept
 make test

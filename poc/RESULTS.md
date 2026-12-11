@@ -69,7 +69,7 @@ Read `code.claude.com/docs/en/legal-and-compliance` and `/remote-control` on 202
 
 - **A1**: login inside a container worked by opening the URL in a host browser and pasting the code back. `auth status` then reports `authMethod: claude.ai`.
 - **A2**: three containers (`a`, `b`, `c`) ran sessions at the same time on the one shared directory. None asked for login again. No errors, no forced logout, and no update attempt so far. `.claude.json` and `settings.json` still parse. The one-hour observation is still running.
-- **A3**: with `remoteControlAtStartup: true` in the shared `settings.json`, all three sessions appeared in the Claude app (reported by the owner). The names shown were not recorded.
+- **A3**: with `remoteControlAtStartup: true` in the shared `settings.json`, all three sessions appeared in the Claude app (reported by the owner). The session from container `b` was shown as `b-shimmying-kurzweil`: the container's hostname followed by generated words. The test set the hostname to the Environment name, so the name starts with it. Whether the prefix really is the hostname has one observation behind it and is not confirmed.
 - **A5**: the shared directory has separate history folders `projects/-workspace-a`, `-workspace-b`, `-workspace-c`, and separate trust entries per path.
 - **A8**: logged in on 2026-12-11, `loginExpiresAt` is 2027-01-08T22:47Z, about 28 days later. To read again after a few days to see whether use extends it.
 - **A9**: the first run showed the expected first-run prompts and login. Later Environments showed only the folder trust prompt (reported by the owner). So pre-trust (A7) is the only thing needed for a prompt-free start.
