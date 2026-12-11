@@ -25,18 +25,112 @@ type DockerInfo interface {
 	Info(ctx context.Context) Docker
 }
 
+// Environments is the Environment Manager as the API uses it.
+type Environments interface {
+	Create(ctx context.Context, manifest []byte) (Environment, error)
+	List(ctx context.Context) ([]Environment, error)
+	Get(ctx context.Context, name string) (Environment, error)
+	Start(ctx context.Context, name string) (Environment, error)
+	Stop(ctx context.Context, name string) (Environment, error)
+	Rebuild(ctx context.Context, name string) (Environment, error)
+	Delete(ctx context.Context, name string) error
+}
+
 // Server serves the Habitat API.
 type Server struct {
-	Store  VersionSource
-	Docker DockerInfo
-	Log    *slog.Logger
+	Store        VersionSource
+	Docker       DockerInfo
+	Environments Environments
+	Log          *slog.Logger
 }
 
 // Handler returns the HTTP handler for the API.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/version", s.handleVersion)
+	mux.HandleFunc("GET /v1/environments", s.handleEnvList)
+	mux.HandleFunc("POST /v1/environments", s.handleEnvCreate)
+	mux.HandleFunc("GET /v1/environments/{name}", s.handleEnvGet)
+	mux.HandleFunc("DELETE /v1/environments/{name}", s.handleEnvDelete)
+	mux.HandleFunc("POST /v1/environments/{name}/{action}", s.handleEnvAction)
 	return mux
+}
+
+// maxBody bounds a request body. A manifest is the largest thing sent.
+const maxBody = 2 << 20
+
+func (s *Server) handleEnvList(w http.ResponseWriter, r *http.Request) {
+	envs, err := s.Environments.List(r.Context())
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, envs)
+}
+
+func (s *Server) handleEnvCreate(w http.ResponseWriter, r *http.Request) {
+	var req CreateEnvironment
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
+		return
+	}
+	env, err := s.Environments.Create(r.Context(), []byte(req.Manifest))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, env)
+}
+
+func (s *Server) handleEnvGet(w http.ResponseWriter, r *http.Request) {
+	env, err := s.Environments.Get(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, env)
+}
+
+func (s *Server) handleEnvDelete(w http.ResponseWriter, r *http.Request) {
+	if err := s.Environments.Delete(r.Context(), r.PathValue("name")); err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleEnvAction(w http.ResponseWriter, r *http.Request) {
+	var op func(context.Context, string) (Environment, error)
+	switch r.PathValue("action") {
+	case "start":
+		op = s.Environments.Start
+	case "stop":
+		op = s.Environments.Stop
+	case "rebuild":
+		op = s.Environments.Rebuild
+	default:
+		writeError(w, http.StatusNotFound, fmt.Errorf("unknown action %q", r.PathValue("action")))
+		return
+	}
+	env, err := op(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, env)
+}
+
+// statusOf maps an error to an HTTP status.
+func statusOf(err error) int {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, ErrConflict):
+		return http.StatusConflict
+	case errors.Is(err, ErrInvalid):
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {

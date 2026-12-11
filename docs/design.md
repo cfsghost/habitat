@@ -423,6 +423,7 @@ The model is desired state plus convergence. The user sets the desired state (`r
 stateDiagram-v2
     [*] --> Pending
     Pending --> Provisioning
+    Pending --> Deleting
     Provisioning --> Running
     Provisioning --> Failed
     Running --> Stopped
@@ -436,6 +437,12 @@ stateDiagram-v2
 ```
 
 - `Provisioning` always creates a new container from the manifest, so starting and rebuilding follow the same path.
+- Starting an Environment whose container is already running leaves that container alone, so the sessions inside it continue. A rebuild always replaces it, but only after the manifest and its image have been checked: if they cannot be used, the running container is left as it is and the rebuild is refused with the reason.
+- Habitat records what the user asked for before acting on a container, and reports an operation as done only after its result is stored. If Habitat stops in between, it finishes or takes over the interrupted operation when it starts again.
+- Stopping an Environment removes its container. Nothing is lost, because everything that persists is in the data volume.
+- If a running container exits or disappears, Habitat notices the next time the Environment is listed or shown, and reports it as `Failed` with the reason. It is not restarted automatically while Habitat keeps running.
+- An Environment can be deleted from `Pending`, which covers one whose creation was interrupted.
+- Containers are named `<habitat-container-name>-env-<environment-name>` and attached to a network named after the Habitat container, so two Habitat installations on one host do not collide.
 - Rebuild, snapshot, and export are operations on an Environment, not states. Whether the container must be paused during a snapshot or export depends on the consistency required.
 - Deleting an Environment keeps its persistent data for a period by default, or requires explicit confirmation. When the data is removed, the Environment's conversation history and per-project entries in the shared configuration directory are removed with it.
 - **Host restart**: the Habitat container is set to restart automatically with Docker. When it starts, it brings every Environment whose desired state is `running` back up. Sessions do not survive a restart of the host or of their container, because their processes end. Their conversations can be resumed in a new session.

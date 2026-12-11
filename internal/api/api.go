@@ -2,6 +2,8 @@
 // and the client for it.
 package api
 
+import "errors"
+
 // DefaultSocket is where habitatd listens inside the Habitat container.
 // It is not in the data volume, so no Environment can reach it.
 const DefaultSocket = "/run/habitat/habitatd.sock"
@@ -29,3 +31,31 @@ type Docker struct {
 type Error struct {
 	Message string `json:"error"`
 }
+
+// Environment is one Environment as reported by the API: its local status
+// (design 7.2) plus a few fields read from its manifest.
+type Environment struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Description  string `json:"description,omitempty"`
+	Image        string `json:"image,omitempty"`
+	DesiredState string `json:"desiredState"`
+	Phase        string `json:"phase"`
+	ContainerID  string `json:"containerId,omitempty"`
+	LastError    string `json:"lastError,omitempty"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
+}
+
+// CreateEnvironment is the body of POST /v1/environments.
+type CreateEnvironment struct {
+	// Manifest is the text of the Environment's manifest.yaml.
+	Manifest string `json:"manifest"`
+}
+
+// Errors that decide the HTTP status of a failed request. Wrap them with %w.
+var (
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+	ErrInvalid  = errors.New("invalid")
+)

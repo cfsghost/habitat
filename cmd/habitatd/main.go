@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/environment"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
 	"github.com/cfsghost/habitat/internal/version"
@@ -34,7 +35,10 @@ func main() {
 		usage()
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "habitat:", err)
+		// errFailed follows output that already explains the failure.
+		if err != errFailed {
+			fmt.Fprintln(os.Stderr, "habitat:", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -60,13 +64,17 @@ func serve() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	st, err := store.Open(ctx, env("HABITAT_DATA", "/data"))
+	dataRoot := env("HABITAT_DATA", "/data")
+	st, err := store.Open(ctx, dataRoot)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
-	docker := runtime.NewDocker(env("HABITAT_DOCKER_SOCKET", runtime.DefaultDockerSocket))
+	docker, err := runtime.NewDocker(env("HABITAT_DOCKER_SOCKET", runtime.DefaultDockerSocket))
+	if err != nil {
+		return err
+	}
 	if d := docker.Info(ctx); d.Reachable {
 		log.Info("docker reachable", "version", d.Version, "os", d.OS, "arch", d.Arch)
 	} else {
@@ -75,17 +83,35 @@ func serve() error {
 	}
 
 	log.Info("starting", "version", version.Version, "commit", version.Commit)
-	srv := &api.Server{Store: st, Docker: docker, Log: log}
+	envs := environment.NewManager(environment.Config{
+		DataRoot:  dataRoot,
+		BaseImage: env("HABITAT_BASE_IMAGE", "habitat-base:dev"),
+		UID:       1000,
+		GID:       1000,
+		Self: func(ctx context.Context) (runtime.Self, error) {
+			return docker.Self(ctx, dataRoot)
+		},
+	}, st, docker, log)
+	// Bring Environments back to their desired state without delaying the API.
+	go envs.Reconcile(ctx)
+
+	srv := &api.Server{Store: st, Docker: docker, Environments: envs, Log: log}
 	return srv.Serve(ctx, env("HABITAT_SOCKET", api.DefaultSocket))
 }
 
 func ctl(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("missing command. Available: version")
+		return fmt.Errorf("missing command. Available: env, version")
+	}
+	c := api.NewClient(env("HABITAT_SOCKET", api.DefaultSocket))
+	if args[0] == "env" {
+		// Lifecycle operations wait for containers to stop and start.
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		return ctlEnv(ctx, c, args[1:])
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	c := api.NewClient(env("HABITAT_SOCKET", api.DefaultSocket))
 	switch args[0] {
 	case "ready":
 		// Used by the host CLI to wait for the service. Silent on success.

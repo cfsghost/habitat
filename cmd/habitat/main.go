@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/term"
 	"os"
 	"os/exec"
 	"runtime"
@@ -72,6 +73,15 @@ const usageText = `usage: habitat <command>
   up [--recreate]   start the Habitat container (create it if needed)
   down              stop and remove the Habitat container (data is kept)
   version           show the CLI and service versions
+
+  env create <name> [--image IMAGE] [--cpus N] [--memory SIZE] [--description TEXT]
+  env create -f <manifest.yaml>
+  env list
+  env show <name>
+  env start <name>
+  env stop <name>
+  env rebuild <name>      replace the container; workspace, HOME and tools are kept
+  env delete <name> --yes
 
 Environment variables:
   HABITAT_IMAGE          image of the Habitat container (default habitat:dev)
@@ -319,14 +329,53 @@ func down(cfg config) error {
 
 // forward runs a command in the Habitat container with the user's terminal attached.
 func forward(c container, args []string) error {
+	stdin, args, err := manifestInput(args)
+	if err != nil {
+		return err
+	}
+	if stdin != os.Stdin {
+		defer stdin.Close()
+	}
 	a := []string{"exec", "-i"}
-	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
-		if fo, err := os.Stdout.Stat(); err == nil && fo.Mode()&os.ModeCharDevice != 0 {
-			a = append(a, "-t")
-		}
+	// A terminal is requested only when both ends are one. /dev/null is a
+	// character device too, so the file mode alone does not tell.
+	if term.IsTerminal(int(stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+		a = append(a, "-t")
 	}
 	a = append(a, c.id, "habitatd", "ctl")
 	cmd := exec.Command("docker", append(a, args...)...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, os.Stdout, os.Stderr
 	return cmd.Run()
+}
+
+// manifestInput handles `env create -f <file>`. The service runs in a
+// container and cannot open a file on the host, so the file is opened here,
+// sent as standard input, and the argument is replaced with "-".
+func manifestInput(args []string) (*os.File, []string, error) {
+	if len(args) < 2 || args[0] != "env" || args[1] != "create" {
+		return os.Stdin, args, nil
+	}
+	out := append([]string(nil), args...)
+	for i := 2; i < len(out); i++ {
+		var path string
+		switch a := out[i]; {
+		case (a == "-f" || a == "--f") && i+1 < len(out):
+			path = out[i+1]
+			out[i+1] = "-"
+		case strings.HasPrefix(a, "-f="), strings.HasPrefix(a, "--f="):
+			path = a[strings.Index(a, "=")+1:]
+			out[i] = "-f=-"
+		default:
+			continue
+		}
+		if path == "-" {
+			return os.Stdin, out, nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return f, out, nil
+	}
+	return os.Stdin, args, nil
 }

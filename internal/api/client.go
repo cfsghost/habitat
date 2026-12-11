@@ -1,11 +1,14 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 )
 
 // Client calls the Habitat API over a Unix socket.
@@ -29,11 +32,55 @@ func (c *Client) Version(ctx context.Context) (VersionInfo, error) {
 	return v, c.get(ctx, "/v1/version", &v)
 }
 
+// Environments lists every Environment.
+func (c *Client) Environments(ctx context.Context) ([]Environment, error) {
+	var v []Environment
+	return v, c.do(ctx, http.MethodGet, "/v1/environments", nil, &v)
+}
+
+// Environment returns one Environment by name.
+func (c *Client) Environment(ctx context.Context, name string) (Environment, error) {
+	var v Environment
+	return v, c.do(ctx, http.MethodGet, "/v1/environments/"+url.PathEscape(name), nil, &v)
+}
+
+// CreateEnvironment creates and starts an Environment from manifest text.
+func (c *Client) CreateEnvironment(ctx context.Context, manifest string) (Environment, error) {
+	var v Environment
+	return v, c.do(ctx, http.MethodPost, "/v1/environments", CreateEnvironment{Manifest: manifest}, &v)
+}
+
+// EnvironmentAction runs start, stop or rebuild on an Environment.
+func (c *Client) EnvironmentAction(ctx context.Context, name, action string) (Environment, error) {
+	var v Environment
+	return v, c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/"+action, nil, &v)
+}
+
+// DeleteEnvironment deletes an Environment and its data.
+func (c *Client) DeleteEnvironment(ctx context.Context, name string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/environments/"+url.PathEscape(name), nil, nil)
+}
+
 func (c *Client) get(ctx context.Context, path string, out any) error {
+	return c.do(ctx, http.MethodGet, path, nil, out)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
 	// The host part is ignored: the transport always dials the socket.
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://habitat"+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, "http://habitat"+path, body)
 	if err != nil {
 		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -46,6 +93,9 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 			return fmt.Errorf("%s", e.Message)
 		}
 		return fmt.Errorf("habitatd returned %s", resp.Status)
+	}
+	if out == nil {
+		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

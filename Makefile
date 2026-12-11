@@ -5,7 +5,7 @@ LDFLAGS := -X $(PKG).Version=$(VERSION) -X $(PKG).Commit=$(COMMIT)
 IMAGE   ?= habitat:dev
 BASE    ?= habitat-base:dev
 
-.PHONY: all cli image base base-multiarch test vet
+.PHONY: all cli image base base-multiarch test integration vet
 
 all: cli image base
 
@@ -29,6 +29,11 @@ base-multiarch:
 
 test:
 	go test ./...
+
+# End-to-end test against the local Docker engine. Each run uses resources with
+# a random name of its own and removes only those.
+integration: all
+	sh test/integration.sh
 
 vet:
 	go vet ./...

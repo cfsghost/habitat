@@ -18,6 +18,16 @@ var migrations = []string{
 		key   TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	)`,
+	`CREATE TABLE environments (
+		id            TEXT PRIMARY KEY,
+		name          TEXT NOT NULL UNIQUE,
+		desired_state TEXT NOT NULL,
+		phase         TEXT NOT NULL,
+		container_id  TEXT NOT NULL DEFAULT '',
+		last_error    TEXT NOT NULL DEFAULT '',
+		created_at    TEXT NOT NULL,
+		updated_at    TEXT NOT NULL
+	)`,
 }
 
 // SchemaVersion is the schema version this build expects.
