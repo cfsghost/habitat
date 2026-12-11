@@ -23,6 +23,7 @@ import (
 const (
 	SessionShell   = "shell"
 	SessionCommand = "command"
+	// An agent session's kind is the agent's type, such as "claude-code".
 )
 
 var (
@@ -56,13 +57,21 @@ func (m *Manager) SessionStart(ctx context.Context, name string, req api.Session
 	if err := m.mustRun(ctx, &e); err != nil {
 		return none, err
 	}
-	kind := SessionCommand
-	if len(req.Argv) == 0 {
-		kind = SessionShell
+	hreq := helper.SessionRequest{Name: req.Name, Kind: SessionCommand, Argv: req.Argv, Term: req.Term, Rows: req.Rows, Cols: req.Cols}
+	switch {
+	case req.Agent != "":
+		// The version stays installed from here until the helper has it
+		// running, after which it is found among the sessions.
+		m.agents.RLock()
+		defer m.agents.RUnlock()
+		if hreq.Argv, hreq.Env, err = m.agentCommand(ctx, &e, req); err != nil {
+			return none, err
+		}
+		hreq.Kind = req.Agent
+	case len(req.Argv) == 0:
+		hreq.Kind = SessionShell
 	}
-	s, err := m.hp.StartSession(ctx, m.socket(e.ID), helper.SessionRequest{
-		Name: req.Name, Kind: kind, Argv: req.Argv, Term: req.Term, Rows: req.Rows, Cols: req.Cols,
-	})
+	s, err := m.hp.StartSession(ctx, m.socket(e.ID), hreq)
 	if err != nil {
 		return none, helperError(name, err)
 	}

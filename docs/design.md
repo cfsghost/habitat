@@ -173,11 +173,22 @@ Holds all Claude Code specific knowledge:
 Claude Code is managed centrally by Habitat. It is not installed or maintained separately inside each Environment:
 
 - Habitat stores the Claude Code Linux executable per version (`agents/claude-code/<version>/`).
-- It is mounted read-only into every Environment, and all of Claude Code's update paths are turned off with `DISABLE_UPDATES`.
-- Downloads are verified against the checksums in Anthropic's signed release manifest.
-- A running session reads parts of its executable from disk, so a version directory is removed only when no session uses it.
+- The whole `agents/claude-code/` directory is mounted read-only into every Environment at `/opt/agents/claude-code`. Which version a session runs is decided when the session starts, so installing a version needs no new container. A container created before this mount existed has to be rebuilt once.
+- All of Claude Code's update paths are turned off with `DISABLE_UPDATES` in the session's environment. The executable is on a read-only mount, and its version is Habitat's to choose.
+- A running Claude Code reads parts of its executable from disk, so a version directory is removed only when nothing runs it. This does not go by how sessions were started: Habitat asks the helper of every running Environment for the program of each process in the container, so Claude Code started by hand from a shell session counts too. An Environment that cannot be asked counts as using the version. Two things are out of reach: a process of another user in the container, and an Environment that hides what it runs, which only loses its own running program. The default version is never removed.
+- An installation is used only if it is complete: its record names this machine's platform and the executable is a regular file of the recorded size. One that is not complete is refused with the command that repairs it, and installing the version again replaces it with a verified download.
+- Work on one version (a download, a removal) holds only that version. A slow download does not hold up installing, removing or choosing another version, two requests for the same version share one download, and a request that is given up stops waiting.
 - To upgrade, Habitat downloads the new version into a new version directory. Each Environment uses the new version the next time an agent is started. Running agents are not affected.
-- A manifest may pin a version. If it does not, the Environment follows Habitat's default version.
+- A manifest may pin a version. If it does not, the Environment follows Habitat's default version at the time a session starts. The first version installed becomes the default.
+
+A download is trusted because of two checks. Neither depends on where the files came from:
+
+1. The release's `manifest.json` must carry a valid detached signature (`manifest.json.sig`) by Anthropic's release signing key. A copy of that key is built into Habitat, and a test checks its fingerprint against the one Anthropic publishes (`31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`). The signed manifest must also name the version that was asked for, so that a correctly signed manifest of another release is not accepted in its place.
+2. The executable must have exactly the size and SHA-256 checksum the signed manifest states for the platform.
+
+A release without a signature is not installed. Anthropic signs releases from 2.1.89 on. A download is written to a temporary directory and appears under its version number only when it is complete and verified. `latest` and `stable` are looked up at the download site only to learn a version number. That version is then verified like any other. Requests to the download site carry a generic user agent and nothing about the installation or its user.
+
+Launch settings come from the Environment's manifest entry for the agent: `permissionMode` and `model` become Claude Code's `--permission-mode` and `--model` options, and `args` is added after them, followed by the arguments given when the session is started. Habitat passes these values on and gives them no meaning, so that a mode or model added by a newer Claude Code version works without a change to Habitat.
 
 Limitation: the executable must match the container's CPU architecture and libc. Images based on glibc and on musl (for example Alpine) need different executables.
 
@@ -279,7 +290,7 @@ Credentials from the second path are not managed by the Credential Store. They a
 | Name | Name. Unique on a host. Limited to lowercase letters, digits, and hyphens, because it is used in the workspace path (see 6.2) |
 | Description | Description |
 | Image | The Habitat base image, or an image built on it (see 7.4) |
-| Agents | List of agents. Each entry has a `type`, an optional version, and launch settings and whether sessions can be started remotely (see 9.1). Only `claude-code` at first |
+| Agents | List of agents. Each entry has a `type`, an optional `version`, launch settings (`permissionMode`, `model`, `args`; see 5.5) and whether sessions can be started remotely (see 9.1). Only `claude-code` at first |
 | Secrets | References to Environment-specific credentials |
 | Resources | CPU and memory limits |
 | Ports | Container ports to make reachable from the host (see 8.2) |
@@ -369,7 +380,9 @@ habitat/                       # root of the Habitat data volume
 │   └── env/<environment-id>/
 ├── agents/
 │   └── claude-code/
-│       └── <version>/         # mounted read-only into each Environment
+│       ├── <version>/         # the executable and a record of its verification
+│       └── default            # the default version's number
+│                              # (the directory is mounted read-only into each Environment)
 ├── agent-state/
 │   └── claude-code/           # shared Claude Code configuration directory, mounted
 │                              # read-write into every Environment (CLAUDE_CONFIG_DIR)

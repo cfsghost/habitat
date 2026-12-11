@@ -50,6 +50,12 @@ type Environments interface {
 	// SessionAttach connects to a session's terminal. ctx bounds only the
 	// connecting.
 	SessionAttach(ctx context.Context, name, session string) (stream.Conn, error)
+
+	// Agents: the installed versions of an agent type, newest first.
+	AgentVersions(ctx context.Context, agent string) ([]AgentVersion, error)
+	AgentInstall(ctx context.Context, agent string, req InstallAgent) (AgentVersion, error)
+	AgentSetDefault(ctx context.Context, agent, version string) (AgentVersion, error)
+	AgentRemove(ctx context.Context, agent, version string) error
 }
 
 // Server serves the Habitat API.
@@ -88,6 +94,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/environments/{name}/sessions/{session}", s.handleSessionRemove)
 	mux.HandleFunc("GET /v1/environments/{name}/sessions/{session}/attach", s.handleSessionAttach)
 	mux.HandleFunc("POST /v1/environments/{name}/{action}", s.handleEnvAction)
+	mux.HandleFunc("GET /v1/agents/{agent}/versions", s.handleAgentVersions)
+	mux.HandleFunc("POST /v1/agents/{agent}/versions", s.handleAgentInstall)
+	mux.HandleFunc("DELETE /v1/agents/{agent}/versions/{version}", s.handleAgentRemove)
+	mux.HandleFunc("PUT /v1/agents/{agent}/default", s.handleAgentDefault)
 	return mux
 }
 
@@ -218,6 +228,52 @@ func (s *Server) handleEnvExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAgentVersions(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Environments.AgentVersions(r.Context(), r.PathValue("agent"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleAgentInstall(w http.ResponseWriter, r *http.Request) {
+	var req InstallAgent
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
+		return
+	}
+	// The download stops when whoever asked for it goes away.
+	v, err := s.Environments.AgentInstall(r.Context(), r.PathValue("agent"), req)
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) handleAgentDefault(w http.ResponseWriter, r *http.Request) {
+	var req SetAgentDefault
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
+		return
+	}
+	v, err := s.Environments.AgentSetDefault(r.Context(), r.PathValue("agent"), req.Version)
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) handleAgentRemove(w http.ResponseWriter, r *http.Request) {
+	if err := s.Environments.AgentRemove(r.Context(), r.PathValue("agent"), r.PathValue("version")); err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // statusOf maps an error to an HTTP status.

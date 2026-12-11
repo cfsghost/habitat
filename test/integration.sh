@@ -6,7 +6,8 @@
 # container, the data volume and the network, refuses to start if any of them
 # already exists, and at the end removes only what carries those names. Nothing
 # else on the machine is touched, including an installed Habitat or the
-# leftovers of another run. Claude Code is not involved.
+# leftovers of another run. Claude Code itself is never run or downloaded: a
+# stand-in script takes its place.
 set -eu
 
 RUN=habitat-it-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
@@ -261,6 +262,74 @@ printf 'name: from-file\ndescription: From a file\nagents:\n  - type: claude-cod
 $H env create -f "$m" >/dev/null
 expect_phase from-file Running
 $H env show from-file | grep -q 'From a file' || fail "description not shown"
+
+step "Claude Code is started at the chosen version, from a read-only mount"
+# A stand-in for the program: it records how it was started and stays. The
+# real one is never run here, and nothing is downloaded.
+$H agent list | grep -q 'No version' || fail "a version is listed before any was installed"
+expect_fail "habitat agent install" $H session start web --claude --detach
+expect_fail "not a Claude Code version" $H agent install ../../etc
+case $(docker exec "$RUN" uname -m) in aarch64|arm64) plat=linux-arm64;; *) plat=linux-x64;; esac
+# record <version>: write the record a verified download leaves.
+record() {
+  docker exec "$RUN" sh -c "cd /data/agents/claude-code/$1 && chmod 555 claude \
+    && printf '{\"version\":\"$1\",\"platform\":\"$plat\",\"checksum\":\"x\",\"size\":%s,\"installedAt\":\"2026-01-01T00:00:00Z\"}' \$(wc -c < claude) > release.json"
+}
+for v in 9.9.1 9.9.2; do
+  docker exec -i "$RUN" sh -c "mkdir -p /data/agents/claude-code/$v && cat > /data/agents/claude-code/$v/claude" <<EOF2
+#!/bin/sh
+printf 'version=$v args=%s updates=%s\\n' "\$*" "\$DISABLE_UPDATES" > claude-ran
+exec sleep 600
+EOF2
+  record $v
+done
+expect_fail "not installed" $H agent default 9.9.4
+$H agent default 9.9.1 >/dev/null
+$H agent list | grep -q '9\.9\.1 *yes' || fail "the default version is not marked: $($H agent list)"
+ran() { # ran <environment>: what the stand-in recorded, once it has
+  i=0
+  until out=$($H env exec "$1" -- cat claude-ran 2>/dev/null); do
+    i=$((i+1)); [ $i -lt 50 ] || fail "Claude Code did not start in $1"; sleep 0.1
+  done
+  echo "$out"
+}
+$H session start web --claude --name cc --detach -- --continue >/dev/null
+[ "$(ran web)" = "version=9.9.1 args=--continue updates=1" ] || fail "started as: $(ran web)"
+$H session list web | grep -q 'claude-code.*/opt/agents/claude-code/9.9.1/claude' || fail "the session is not listed as Claude Code"
+if inside sh -c 'touch /opt/agents/claude-code/9.9.1/x || echo x >> /opt/agents/claude-code/9.9.1/claude' 2>/dev/null; then
+  fail "the environment can change the program"
+fi
+m=$(mktemp)
+printf 'name: tuned\nagents:\n  - type: claude-code\n    version: 9.9.2\n    permissionMode: plan\n    model: opus\n    args: ["--verbose"]\n' > "$m"
+$H env create -f "$m" >/dev/null
+rm -f "$m"
+$H session start tuned --claude --name cc --detach >/dev/null
+[ "$(ran tuned)" = "version=9.9.2 args=--permission-mode plan --model opus --verbose updates=1" ] || fail "started as: $(ran tuned)"
+expect_fail "default version" $H agent remove 9.9.1
+$H session stop tuned cc >/dev/null
+$H session stop web cc >/dev/null
+$H agent remove 9.9.2 >/dev/null
+if docker exec "$RUN" test -e /data/agents/claude-code/9.9.2; then fail "remove left the version"; fi
+
+step "a version is kept while it runs, however it was started"
+# A real program this time, so that it is what the process runs: the helper,
+# which stays when asked to serve. It is started by a command session, not as
+# Claude Code.
+docker exec "$RUN" sh -c 'mkdir -p /data/agents/claude-code/9.9.3 && cp "${HABITAT_HELPER:-/usr/local/lib/habitat/helper}" /data/agents/claude-code/9.9.3/claude'
+record 9.9.3
+$H session start web --name byhand --detach -- sh -c '/opt/agents/claude-code/9.9.3/claude serve --socket /tmp/stand-in.sock' >/dev/null
+i=0; until inside test -S /tmp/stand-in.sock; do i=$((i+1)); [ $i -lt 50 ] || fail "the stand-in did not start"; sleep 0.1; done
+expect_fail "is running in an environment" $H agent remove 9.9.3
+$H session stop web byhand >/dev/null
+$H agent remove 9.9.3 >/dev/null
+
+step "an incomplete installation is refused, not run"
+docker exec "$RUN" chmod 444 /data/agents/claude-code/9.9.1/claude
+expect_fail "may not read and run" $H session start web --claude --detach
+docker exec "$RUN" rm /data/agents/claude-code/9.9.1/claude
+expect_fail "Repair it with: habitat agent install 9.9.1" $H session start web --claude --detach
+expect_fail "not installed" $H session start tuned --claude --detach
+$H env delete tuned --yes >/dev/null
 
 step "bad requests are refused with a reason"
 expect_fail "already exists" $H env create web

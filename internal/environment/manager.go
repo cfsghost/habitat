@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/claudecode"
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
@@ -28,6 +29,8 @@ const (
 	LabelEnvName  = "io.habitat.environment.name"
 	// LabelHelper names the helper build the container was started with.
 	LabelHelper = "io.habitat.helper"
+	// LabelAgents is set on containers that have the agent programs mounted.
+	LabelAgents = "io.habitat.agents"
 
 	RoleEnvironment = "environment"
 	RoleBase        = "base"
@@ -86,6 +89,9 @@ type Config struct {
 	// HelperWait is how long a new container's helper gets to answer.
 	// 0 means DefaultHelperWait.
 	HelperWait time.Duration
+	// ClaudeCode holds the installed versions of Claude Code. Without it no
+	// agent session can be started.
+	ClaudeCode *claudecode.Store
 }
 
 // DefaultHelperWait is how long a new container's helper gets to answer.
@@ -107,6 +113,10 @@ type Manager struct {
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex // one per Environment ID
 	self  *runtime.Self
+
+	// agents is held for reading while an agent session starts and for
+	// writing while a version is removed.
+	agents sync.RWMutex
 }
 
 // NewManager returns a Manager.
@@ -551,6 +561,7 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 			LabelEnvID:    e.ID,
 			LabelEnvName:  e.Name,
 			LabelHelper:   m.cfg.HelperBuild,
+			LabelAgents:   "1",
 		},
 		Mounts: []runtime.Mount{
 			{Volume: self.DataVolume, Subpath: sub("workspace"), Target: workspace, NoCopy: true},
@@ -560,6 +571,10 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 			{Volume: self.DataVolume, Subpath: sub("tools"), Target: ToolsDir, NoCopy: true},
 			{Volume: self.DataVolume, Subpath: sub("run"), Target: RunDir, NoCopy: true},
 			{Volume: self.DataVolume, Subpath: path.Join(helper.StoreDir, m.cfg.HelperBuild), Target: HelperDir, ReadOnly: true, NoCopy: true},
+			// Every installed version of the agent, read-only. Which one a
+			// session runs is decided when it starts, so a new version needs
+			// no new container.
+			{Volume: self.DataVolume, Subpath: claudecode.StoreDir, Target: claudecode.MountDir, ReadOnly: true, NoCopy: true},
 		},
 		Network: network,
 		CPUs:    mf.Resources.CPUs,

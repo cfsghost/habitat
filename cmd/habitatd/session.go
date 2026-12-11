@@ -20,6 +20,7 @@ import (
 
 const sessionUsage = `usage:
   habitat session start <environment> [--name NAME] [--detach] [-- <command> [arguments...]]
+  habitat session start <environment> --claude [--name NAME] [--detach] [-- <arguments for Claude Code...>]
   habitat session list [<environment>]
   habitat session attach <environment> <session>
   habitat session stop <environment> <session>
@@ -27,7 +28,10 @@ const sessionUsage = `usage:
 A session is a program on a terminal of its own in an environment: a shell
 unless a command is given. It keeps running when you leave it. <session> is
 its ID or its name. While attached, press Ctrl-] and then d to leave the
-session running, and Ctrl-] twice to send a Ctrl-] to the program.`
+session running, and Ctrl-] twice to send a Ctrl-] to the program.
+
+With --claude the session runs Claude Code, at the version and with the
+settings of the environment's manifest, or at the default version.`
 
 func ctlSession(c *api.Client, args []string) error {
 	if len(args) == 0 {
@@ -42,6 +46,7 @@ func ctlSession(c *api.Client, args []string) error {
 		name := fs.String("name", "", "a name to refer to the session by")
 		detach := fs.Bool("detach", false, "start the session and do not attach to it")
 		fs.BoolVar(detach, "d", false, "short for --detach")
+		claude := fs.Bool("claude", false, "run Claude Code")
 		fs.SetOutput(io.Discard)
 		// Flags may come before or after the environment. What follows the
 		// environment and is not a flag, or follows "--", is the command.
@@ -56,6 +61,9 @@ func ctlSession(c *api.Client, args []string) error {
 			return fmt.Errorf("%v\n%s", err, sessionUsage)
 		}
 		req := api.SessionRequest{Name: *name, Argv: fs.Args(), Term: os.Getenv("TERM")}
+		if *claude {
+			req.Agent = "claude-code"
+		}
 		req.Rows, req.Cols = terminalSize()
 		s, err := c.StartSession(ctx, env, req)
 		if err != nil {

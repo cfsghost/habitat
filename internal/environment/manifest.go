@@ -15,6 +15,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/claudecode"
 	"github.com/cfsghost/habitat/internal/runtime"
 )
 
@@ -34,9 +35,24 @@ type Manifest struct {
 
 // Agent is one entry of the manifest's agent list.
 type Agent struct {
-	Type    string `yaml:"type"`
+	Type string `yaml:"type"`
+	// Version pins the agent's version. Empty means the default version at
+	// the time a session starts.
 	Version string `yaml:"version,omitempty"`
+	// PermissionMode, Model and Args are how the agent is launched: the
+	// first two become its --permission-mode and --model options and Args
+	// is added after them. Habitat passes them on and gives them no meaning,
+	// so that a mode or model a newer agent version adds works unchanged.
+	PermissionMode string   `yaml:"permissionMode,omitempty"`
+	Model          string   `yaml:"model,omitempty"`
+	Args           []string `yaml:"args,omitempty"`
 }
+
+// Limits of an agent's extra arguments.
+const (
+	MaxAgentArgs   = 64
+	MaxAgentArgLen = 4096
+)
 
 // Resources are the container's limits. Zero values mean no limit.
 type Resources struct {
@@ -105,8 +121,17 @@ func (m *Manifest) Validate() error {
 			return invalid("agents[%d]: type %q is listed more than once", i, a.Type)
 		}
 		seen[a.Type] = true
-		if a.Version != "" && !versionRE.MatchString(a.Version) {
-			return invalid("agents[%d]: version %q is not valid", i, a.Version)
+		if a.Version != "" && !claudecode.ValidVersion(a.Version) {
+			return invalid("agents[%d]: version %q is not valid: give a release number such as 2.1.345, or leave it out to follow the default version", i, a.Version)
+		}
+		if a.PermissionMode != "" && !permissionModeRE.MatchString(a.PermissionMode) {
+			return invalid("agents[%d]: permissionMode %q is not valid", i, a.PermissionMode)
+		}
+		if a.Model != "" && !modelRE.MatchString(a.Model) {
+			return invalid("agents[%d]: model %q is not valid", i, a.Model)
+		}
+		if err := ValidateAgentArgs(a.Args); err != nil {
+			return invalid("agents[%d]: args: %v", i, err)
 		}
 	}
 	if _, err := runtime.NanoCPUs(m.Resources.CPUs); err != nil {
@@ -119,10 +144,25 @@ func (m *Manifest) Validate() error {
 }
 
 var (
-	nameRE    = regexp.MustCompile(`^[a-z]([a-z0-9-]*[a-z0-9])?$`)
-	versionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	memoryRE  = regexp.MustCompile(`^([0-9]+)([kmg]?)(i?b)?$`)
+	nameRE = regexp.MustCompile(`^[a-z]([a-z0-9-]*[a-z0-9])?$`)
+	// Neither starts with a hyphen, so neither can pass for an option.
+	permissionModeRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,31}$`)
+	modelRE          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,127}$`)
+	memoryRE         = regexp.MustCompile(`^([0-9]+)([kmg]?)(i?b)?$`)
 )
+
+// ValidateAgentArgs checks arguments that are passed on to an agent.
+func ValidateAgentArgs(args []string) error {
+	if len(args) > MaxAgentArgs {
+		return fmt.Errorf("more than %d arguments", MaxAgentArgs)
+	}
+	for _, a := range args {
+		if len(a) > MaxAgentArgLen || strings.ContainsRune(a, 0) {
+			return fmt.Errorf("an argument is longer than %d bytes or contains a NUL", MaxAgentArgLen)
+		}
+	}
+	return nil
+}
 
 // MaxNameLength keeps the name usable as a hostname label.
 const MaxNameLength = 63

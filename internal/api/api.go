@@ -77,6 +77,10 @@ type ExecResult struct {
 type SessionRequest struct {
 	// Name is optional. A session can be referred to by it instead of its ID.
 	Name string `json:"name,omitempty"`
+	// Agent, when set, starts that agent instead of a program: "claude-code".
+	// Its version and launch settings come from the Environment's manifest,
+	// and Argv is then added to its arguments.
+	Agent string `json:"agent,omitempty"`
 	// Argv is the program. Empty means a shell.
 	Argv []string `json:"argv,omitempty"`
 	// Term, Rows and Cols describe the terminal of whoever starts it.
@@ -91,7 +95,7 @@ type Session struct {
 	// ID is a number counted from 1 for each start of the container.
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
-	// Kind is "shell" or "command".
+	// Kind is "shell", "command" or an agent's type.
 	Kind    string `json:"kind"`
 	Command string `json:"command"`
 	// State is "running" or "ended".
@@ -107,6 +111,31 @@ type Session struct {
 // A session's terminal is reached with a WebSocket on
 // GET /v1/environments/{name}/sessions/{session}/attach, which carries the
 // frames of package stream.
+
+// AgentVersion is one installed version of an agent.
+type AgentVersion struct {
+	Version     string `json:"version"`
+	Platform    string `json:"platform"`
+	Checksum    string `json:"checksum"`
+	Size        int64  `json:"size"`
+	InstalledAt string `json:"installedAt"`
+	Default     bool   `json:"default"`
+}
+
+// InstallAgent is the body of POST /v1/agents/{type}/versions: download and
+// verify a version. It answers when that is done, which takes as long as
+// the download does.
+type InstallAgent struct {
+	// Version is a release number, "latest" or "stable". Empty means latest.
+	Version string `json:"version,omitempty"`
+	// Default makes the version the default one.
+	Default bool `json:"default,omitempty"`
+}
+
+// SetAgentDefault is the body of PUT /v1/agents/{type}/default.
+type SetAgentDefault struct {
+	Version string `json:"version"`
+}
 
 // Errors that decide the HTTP status of a failed request. Wrap them with %w.
 var (

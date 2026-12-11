@@ -94,10 +94,20 @@ const usageText = `usage: habitat <command>
   session start <environment> [--name NAME] [--detach] [-- <command> [arguments...]]
                           start a shell, or a command, on a terminal of its own
                           and attach to it. It keeps running when you leave
+  session start <environment> --claude [--name NAME] [--detach] [-- <arguments...>]
+                          the same, running Claude Code at the version and
+                          with the settings of the environment's manifest
   session list [<environment>]
   session attach <environment> <session>
                           return to a session. Ctrl-] then d leaves it running
   session stop <environment> <session>
+
+  agent install [<version>|latest|stable] [--default]
+                          download Claude Code and verify it against
+                          Anthropic's signed release manifest
+  agent list
+  agent default <version> the version environments use unless they name one
+  agent remove <version>
 
 Environment variables:
   HABITAT_IMAGE          image of the Habitat container (default habitat:dev)

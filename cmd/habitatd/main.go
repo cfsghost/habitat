@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/claudecode"
 	"github.com/cfsghost/habitat/internal/environment"
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
@@ -88,6 +89,10 @@ func serve() error {
 	if err != nil {
 		return err
 	}
+	agents, err := claudecode.New(dataRoot)
+	if err != nil {
+		return err
+	}
 	log.Info("starting", "version", version.Version, "commit", version.Commit, "helper", helperBuild)
 	envs := environment.NewManager(environment.Config{
 		DataRoot:  dataRoot,
@@ -98,6 +103,7 @@ func serve() error {
 			return docker.Self(ctx, dataRoot)
 		},
 		HelperBuild: helperBuild,
+		ClaudeCode:  agents,
 	}, st, docker, helper.Sockets{}, log)
 	// Bring Environments back to their desired state without delaying the API.
 	go envs.Reconcile(ctx)
@@ -108,7 +114,7 @@ func serve() error {
 
 func ctl(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("missing command. Available: env, session, version")
+		return fmt.Errorf("missing command. Available: env, session, agent, version")
 	}
 	c := api.NewClient(env("HABITAT_SOCKET", api.DefaultSocket))
 	if args[0] == "env" && len(args) > 1 && args[1] == "exec" {
@@ -118,6 +124,10 @@ func ctl(args []string) error {
 	if args[0] == "session" {
 		// An attached terminal stays for as long as the user does.
 		return ctlSession(c, args[1:])
+	}
+	if args[0] == "agent" {
+		// Installing downloads a few hundred megabytes.
+		return ctlAgent(c, args[1:])
 	}
 	if args[0] == "env" {
 		// Lifecycle operations wait for containers to stop and start.

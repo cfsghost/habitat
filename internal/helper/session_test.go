@@ -388,7 +388,9 @@ func TestSlowTerminalIsDropped(t *testing.T) {
 	defer stuck.Close()
 	waitAttached(t, c, "1", 1)
 	ok := attach(t, c, "1")
-	ok.typeIn("i=0; while [ $i -lt 100000 ]; do echo fill-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo finished\n")
+	// One program writes the lines: a shell loop is slow enough on a busy
+	// machine to outlast the wait below.
+	ok.typeIn("yes fill-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -n 100000; echo finished\n")
 	ok.waitFor("\nfinished")
 	if got := waitAttached(t, c, "1", 1); got.State != SessionRunning {
 		t.Errorf("%+v", got)

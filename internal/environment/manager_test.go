@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/claudecode"
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
@@ -188,6 +189,10 @@ func setup(t *testing.T) *fixture {
 	t.Cleanup(func() { st.Close() })
 	rt := newFake()
 	m, hp := newManagerWithHelper(root, st, rt)
+	if m.cfg.ClaudeCode, err = claudecode.New(root); err != nil {
+		t.Fatal(err)
+	}
+	m.cfg.ClaudeCode.Platform = "linux-test"
 	return &fixture{m: m, hp: hp, rt: rt, st: st, root: root}
 }
 
@@ -303,19 +308,20 @@ func TestCreateStartsContainer(t *testing.T) {
 		t.Errorf("unexpected labels: %v", s.Labels)
 	}
 	want := map[string]string{
-		"/workspace/web": "environments/" + e.ID + "/workspace",
-		"/home/dev":      "environments/" + e.ID + "/home",
-		"/opt/tools":     "environments/" + e.ID + "/tools",
-		"/run/habitat":   "environments/" + e.ID + "/run",
-		"/opt/habitat":   "helper/" + fx.m.cfg.HelperBuild,
+		"/workspace/web":          "environments/" + e.ID + "/workspace",
+		"/home/dev":               "environments/" + e.ID + "/home",
+		"/opt/tools":              "environments/" + e.ID + "/tools",
+		"/run/habitat":            "environments/" + e.ID + "/run",
+		"/opt/habitat":            "helper/" + fx.m.cfg.HelperBuild,
+		"/opt/agents/claude-code": "agents/claude-code",
 	}
 	if len(s.Mounts) != len(want) {
 		t.Fatalf("mounts: %+v", s.Mounts)
 	}
 	for _, m := range s.Mounts {
 		// Only HOME may be filled from the image; see runtime.Mount.NoCopy.
-		// Only the helper program is read-only.
-		if m.Volume != "habitat-data" || want[m.Target] != m.Subpath || m.ReadOnly != (m.Target == "/opt/habitat") || m.NoCopy == (m.Target == "/home/dev") {
+		// Only the helper and the agent programs are read-only.
+		if m.Volume != "habitat-data" || want[m.Target] != m.Subpath || m.ReadOnly != (m.Target == "/opt/habitat" || m.Target == "/opt/agents/claude-code") || m.NoCopy == (m.Target == "/home/dev") {
 			t.Errorf("unexpected mount: %+v", m)
 		}
 		// Every mounted directory must exist, or Docker refuses the mount.

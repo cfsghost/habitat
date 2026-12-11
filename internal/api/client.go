@@ -116,6 +116,29 @@ func (c *Client) Attach(ctx context.Context, name, session string) (stream.Conn,
 	return stream.WS(ws), nil
 }
 
+// AgentVersions lists the installed versions of an agent, newest first.
+func (c *Client) AgentVersions(ctx context.Context, agent string) ([]AgentVersion, error) {
+	var v []AgentVersion
+	return v, c.do(ctx, http.MethodGet, "/v1/agents/"+url.PathEscape(agent)+"/versions", nil, &v)
+}
+
+// InstallAgent downloads and verifies a version of an agent.
+func (c *Client) InstallAgent(ctx context.Context, agent string, req InstallAgent) (AgentVersion, error) {
+	var v AgentVersion
+	return v, c.do(ctx, http.MethodPost, "/v1/agents/"+url.PathEscape(agent)+"/versions", req, &v)
+}
+
+// SetAgentDefault makes an installed version the default one.
+func (c *Client) SetAgentDefault(ctx context.Context, agent, version string) (AgentVersion, error) {
+	var v AgentVersion
+	return v, c.do(ctx, http.MethodPut, "/v1/agents/"+url.PathEscape(agent)+"/default", SetAgentDefault{Version: version}, &v)
+}
+
+// RemoveAgentVersion deletes an installed version.
+func (c *Client) RemoveAgentVersion(ctx context.Context, agent, version string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/agents/"+url.PathEscape(agent)+"/versions/"+url.PathEscape(version), nil, nil)
+}
+
 func (c *Client) get(ctx context.Context, path string, out any) error {
 	return c.do(ctx, http.MethodGet, path, nil, out)
 }
