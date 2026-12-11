@@ -4,16 +4,22 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
-	"golang.org/x/term"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
+	"golang.org/x/term"
+
+	"github.com/cfsghost/habitat/internal/attach"
+	"github.com/cfsghost/habitat/internal/stream"
 	"github.com/cfsghost/habitat/internal/version"
 )
 
@@ -85,6 +91,14 @@ const usageText = `usage: habitat <command>
   env exec <name> [--timeout SECONDS] -- <command> [arguments...]
                           run a command in the environment and print its output
 
+  session start <environment> [--name NAME] [--detach] [-- <command> [arguments...]]
+                          start a shell, or a command, on a terminal of its own
+                          and attach to it. It keeps running when you leave
+  session list [<environment>]
+  session attach <environment> <session>
+                          return to a session. Ctrl-] then d leaves it running
+  session stop <environment> <session>
+
 Environment variables:
   HABITAT_IMAGE          image of the Habitat container (default habitat:dev)
   HABITAT_CONTAINER      name of the Habitat container (default habitat)
@@ -118,7 +132,14 @@ func main() {
 		}
 		var c container
 		if c, err = up(cfg, false); err == nil {
-			err = forward(c, args)
+			if args[0] == "session" {
+				var code int
+				if code, err = session(c, args); err == nil && code != 0 {
+					os.Exit(code)
+				}
+			} else {
+				err = forward(c, args)
+			}
 		}
 	}
 	if err != nil {
@@ -380,4 +401,68 @@ func manifestInput(args []string) (*os.File, []string, error) {
 		return f, out, nil
 	}
 	return os.Stdin, args, nil
+}
+
+// How often the command in the Habitat container is told that this one is
+// still here. It gives up after several of these are missed.
+const pingEvery = 3 * time.Second
+
+// session forwards a session command. The terminal stays with this process:
+// when the command in the Habitat container attaches to a session, it says so
+// and the two exchange frames over its standard input and output. Docker is
+// not asked for a terminal, because it does not end a command when the
+// terminal it was started from is closed.
+func session(c container, args []string) (int, error) {
+	a := []string{"exec", "-i", "-e", "HABITAT_STREAM=1"}
+	if os.Getenv("TERM") != "" {
+		a = append(a, "-e", "TERM")
+	}
+	if w, h, err := term.GetSize(int(os.Stdin.Fd())); err == nil {
+		a = append(a, "-e", fmt.Sprintf("HABITAT_TERMINAL_SIZE=%d,%d", h, w))
+	}
+	cmd := exec.Command("docker", append(append(a, c.id, "habitatd", "ctl"), args...)...)
+	// Docker gets its own process group, so that keys such as Ctrl-C reach
+	// the session and not Docker.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return 1, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return 1, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 1, err
+	}
+	finish := func() error {
+		in.Close()
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			cmd.Process.Kill()
+			<-done
+			return nil
+		}
+	}
+	r := bufio.NewReader(out)
+	if head, _ := r.Peek(len(stream.Hello)); string(head) != stream.Hello {
+		// An ordinary answer: a list, a confirmation, or an error.
+		io.Copy(os.Stdout, r)
+		in.Close()
+		return 0, cmd.Wait()
+	}
+	line, err := r.ReadString('\n')
+	names := strings.Fields(strings.TrimPrefix(line, stream.Hello))
+	if err != nil || len(names) != 2 {
+		finish()
+		return 1, errors.New("the Habitat service answered in a way this command does not understand; the two may be of different versions. Run: habitat up --recreate")
+	}
+	code, err := attach.Run(stream.IO(r, in, func() { in.Close() }), names[0], names[1], pingEvery)
+	finish()
+	return code, err
 }

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -20,6 +21,14 @@ import (
 // serve runs a helper on a socket in a short temporary directory (socket
 // paths have a small length limit) and returns the socket's path.
 func serve(t *testing.T) string {
+	t.Helper()
+	socket, _ := serveStop(t)
+	return socket
+}
+
+// serveStop is serve, and also returns a function that stops the helper and
+// waits for it. It may be called more than once.
+func serveStop(t *testing.T) (string, func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "hp")
 	if err != nil {
@@ -31,14 +40,15 @@ func serve(t *testing.T) string {
 	go func() {
 		done <- (&Server{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}).Serve(ctx, socket)
 	}()
+	var once sync.Once
+	stop := func() { once.Do(func() { cancel(); <-done }) }
 	t.Cleanup(func() {
-		cancel()
-		<-done
+		stop()
 		os.RemoveAll(dir)
 	})
 	for i := 0; ; i++ {
 		if _, err := NewClient(socket).Info(context.Background()); err == nil {
-			return socket
+			return socket, stop
 		}
 		if i > 200 {
 			t.Fatal("the helper did not start")

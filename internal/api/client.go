@@ -9,6 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+
+	"github.com/coder/websocket"
+
+	"github.com/cfsghost/habitat/internal/stream"
 )
 
 // Client calls the Habitat API over a Unix socket.
@@ -66,6 +70,50 @@ func (c *Client) Exec(ctx context.Context, name string, req ExecRequest) (ExecRe
 	var res ExecResult
 	err := c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/exec", req, &res)
 	return res, err
+}
+
+// Sessions lists the sessions of one Environment, or of every running one
+// when name is empty.
+func (c *Client) Sessions(ctx context.Context, name string) ([]Session, error) {
+	var v []Session
+	path := "/v1/sessions"
+	if name != "" {
+		path = "/v1/environments/" + url.PathEscape(name) + "/sessions"
+	}
+	return v, c.do(ctx, http.MethodGet, path, nil, &v)
+}
+
+// StartSession starts a session in an Environment.
+func (c *Client) StartSession(ctx context.Context, name string, req SessionRequest) (Session, error) {
+	var v Session
+	return v, c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/sessions", req, &v)
+}
+
+// RemoveSession ends a running session, or forgets an ended one.
+func (c *Client) RemoveSession(ctx context.Context, name, session string) (Session, error) {
+	var v Session
+	return v, c.do(ctx, http.MethodDelete, "/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session), nil, &v)
+}
+
+// Attach connects to a session's terminal. ctx bounds only the connecting.
+func (c *Client) Attach(ctx context.Context, name, session string) (stream.Conn, error) {
+	ws, resp, err := websocket.Dial(ctx,
+		"ws://habitat/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session)+"/attach",
+		&websocket.DialOptions{HTTPClient: c.http})
+	if err != nil {
+		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+			var e Error
+			if resp.Body != nil {
+				json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&e)
+			}
+			if e.Message != "" {
+				return nil, fmt.Errorf("%s", e.Message)
+			}
+			return nil, fmt.Errorf("habitatd returned %s", resp.Status)
+		}
+		return nil, fmt.Errorf("cannot reach habitatd: %w", err)
+	}
+	return stream.WS(ws), nil
 }
 
 func (c *Client) get(ctx context.Context, path string, out any) error {

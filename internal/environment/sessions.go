@@ -1,0 +1,224 @@
+package environment
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/helper"
+	"github.com/cfsghost/habitat/internal/store"
+	"github.com/cfsghost/habitat/internal/stream"
+)
+
+// Sessions are kept by the helper inside each Environment's container, not by
+// Habitat: they exist exactly as long as that container runs, so there is
+// nothing to store and nothing to bring back in line. Habitat finds out by
+// asking. That is also why they survive a restart of Habitat.
+
+// Session kinds.
+const (
+	SessionShell   = "shell"
+	SessionCommand = "command"
+)
+
+var (
+	sessionRef  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	sessionName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+	sessionID   = regexp.MustCompile(`^[0-9]{1,9}$`)
+	termType    = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
+)
+
+// maxListed bounds how many sessions are taken from one helper's answer.
+const maxListed = helper.MaxSessions + helper.KeptSessions
+
+// SessionStart starts a program on a terminal of its own in the Environment.
+func (m *Manager) SessionStart(ctx context.Context, name string, req api.SessionRequest) (api.Session, error) {
+	var none api.Session
+	switch {
+	case req.Name != "" && !sessionName.MatchString(req.Name):
+		return none, fmt.Errorf("%w: a session name is 1 to 32 lower-case letters, digits and hyphens, and starts with a letter", api.ErrInvalid)
+	case len(req.Argv) > 0 && req.Argv[0] == "":
+		return none, fmt.Errorf("%w: no command given", api.ErrInvalid)
+	}
+	// The terminal type comes from the user's own environment and is only a
+	// hint. One that cannot be used is left out, not refused.
+	if !termType.MatchString(req.Term) {
+		req.Term = ""
+	}
+	e, err := m.byName(ctx, name)
+	if err != nil {
+		return none, err
+	}
+	if err := m.mustRun(ctx, &e); err != nil {
+		return none, err
+	}
+	kind := SessionCommand
+	if len(req.Argv) == 0 {
+		kind = SessionShell
+	}
+	s, err := m.hp.StartSession(ctx, m.socket(e.ID), helper.SessionRequest{
+		Name: req.Name, Kind: kind, Argv: req.Argv, Term: req.Term, Rows: req.Rows, Cols: req.Cols,
+	})
+	if err != nil {
+		return none, helperError(name, err)
+	}
+	out, ok := sessionFromHelper(name, s)
+	if !ok {
+		return none, fmt.Errorf("the helper in environment %q gave an answer that cannot be used", name)
+	}
+	return out, nil
+}
+
+// Sessions lists the sessions of one Environment, oldest first, or of every
+// running Environment when name is empty.
+func (m *Manager) Sessions(ctx context.Context, name string) ([]api.Session, error) {
+	if name != "" {
+		e, err := m.byName(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.mustRun(ctx, &e); err != nil {
+			return nil, err
+		}
+		return m.sessionsOf(ctx, e)
+	}
+	rows, err := m.st.Environments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []api.Session{}
+	for _, e := range rows {
+		if m.observe(ctx, &e).Phase != PhaseRunning {
+			continue
+		}
+		// One Environment that does not answer must not hide the others.
+		one, cancel := context.WithTimeout(ctx, 5*time.Second)
+		list, err := m.sessionsOf(one, e)
+		cancel()
+		if err != nil {
+			m.log.Warn("cannot list sessions", "environment", e.Name, "error", err)
+			continue
+		}
+		out = append(out, list...)
+	}
+	return out, nil
+}
+
+func (m *Manager) sessionsOf(ctx context.Context, e store.Environment) ([]api.Session, error) {
+	list, err := m.hp.Sessions(ctx, m.socket(e.ID))
+	if err != nil {
+		return nil, helperError(e.Name, err)
+	}
+	out := []api.Session{}
+	for _, s := range list {
+		if len(out) == maxListed {
+			break
+		}
+		if v, ok := sessionFromHelper(e.Name, s); ok {
+			out = append(out, v)
+		}
+	}
+	return out, nil
+}
+
+// SessionRemove ends a running session, or forgets an ended one. session is
+// an ID or a name.
+func (m *Manager) SessionRemove(ctx context.Context, name, session string) (api.Session, error) {
+	var none api.Session
+	socket, err := m.sessionSocket(ctx, name, session)
+	if err != nil {
+		return none, err
+	}
+	s, err := m.hp.RemoveSession(ctx, socket, session)
+	if err != nil {
+		return none, helperError(name, err)
+	}
+	out, ok := sessionFromHelper(name, s)
+	if !ok {
+		return none, fmt.Errorf("the helper in environment %q gave an answer that cannot be used", name)
+	}
+	return out, nil
+}
+
+// SessionAttach connects to a session's terminal. ctx bounds only the
+// connecting. What arrives on the connection comes from inside the
+// Environment and is terminal output for the user, nothing else.
+func (m *Manager) SessionAttach(ctx context.Context, name, session string) (stream.Conn, error) {
+	socket, err := m.sessionSocket(ctx, name, session)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := m.hp.Attach(ctx, socket, session)
+	if err != nil {
+		return nil, helperError(name, err)
+	}
+	return conn, nil
+}
+
+func (m *Manager) sessionSocket(ctx context.Context, name, session string) (string, error) {
+	if !sessionRef.MatchString(session) {
+		return "", fmt.Errorf("%w: %q is not a session ID or name", api.ErrInvalid, session)
+	}
+	e, err := m.byName(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if err := m.mustRun(ctx, &e); err != nil {
+		return "", err
+	}
+	return m.socket(e.ID), nil
+}
+
+// sessionFromHelper copies what Habitat reports about a session out of the
+// helper's answer. The answer comes from inside the Environment: anything
+// that does not look like what a helper sends is dropped or cleaned, so that
+// it cannot disturb the terminal it is listed on.
+func sessionFromHelper(env string, s helper.Session) (api.Session, bool) {
+	if !sessionID.MatchString(s.ID) || (s.State != helper.SessionRunning && s.State != helper.SessionEnded) {
+		return api.Session{}, false
+	}
+	out := api.Session{
+		Environment: env, ID: s.ID, State: s.State,
+		Kind: printable(s.Kind, 32), Command: printable(strings.Join(s.Argv, " "), 200),
+		StartedAt: timestamp(s.StartedAt), EndedAt: timestamp(s.EndedAt),
+		Attached: min(max(s.Attached, 0), 9999),
+	}
+	if sessionName.MatchString(s.Name) {
+		out.Name = s.Name
+	}
+	if s.State == helper.SessionEnded {
+		out.ExitCode = min(max(s.ExitCode, 0), 255)
+		out.Signal = printable(s.Signal, 32)
+	}
+	return out, true
+}
+
+// printable keeps at most n characters of s and replaces what a terminal
+// would act on instead of showing.
+func printable(s string, n int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count == n {
+			b.WriteString("...")
+			break
+		}
+		if !unicode.IsPrint(r) {
+			r = '?'
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+func timestamp(s string) string {
+	if _, err := time.Parse(time.RFC3339, s); err != nil {
+		return ""
+	}
+	return s
+}

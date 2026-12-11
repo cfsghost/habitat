@@ -18,6 +18,7 @@ import (
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
+	"github.com/cfsghost/habitat/internal/stream"
 )
 
 // fakeRuntime stands in for Docker.
@@ -202,6 +203,10 @@ type fakeHelper struct {
 	execs  []helper.ExecRequest
 	result helper.ExecResult
 	err    error
+
+	sessions map[string][]helper.Session // by socket
+	started  []helper.SessionRequest
+	far      stream.Conn // the helper's end of the last attached stream
 }
 
 // alive reports whether a running container has this socket's directory mounted.
@@ -1106,5 +1111,201 @@ func TestReconcileReplacesContainersWithoutAHelper(t *testing.T) {
 	}
 	if got, _ := fx.m.Get(ctx, "current"); got.ContainerID != current.ContainerID {
 		t.Error("a container with a helper was replaced")
+	}
+}
+
+func (h *fakeHelper) StartSession(_ context.Context, socket string, req helper.SessionRequest) (helper.Session, error) {
+	if h.silent || !h.alive(socket) {
+		return helper.Session{}, helper.ErrUnreachable
+	}
+	if h.err != nil {
+		return helper.Session{}, h.err
+	}
+	h.started = append(h.started, req)
+	argv := req.Argv
+	if len(argv) == 0 {
+		argv = []string{"/bin/bash", "-l"}
+	}
+	s := helper.Session{
+		ID: fmt.Sprint(len(h.sessions[socket]) + 1), Name: req.Name, Kind: req.Kind, Argv: argv,
+		State: helper.SessionRunning, StartedAt: "2026-01-02T03:04:05Z",
+	}
+	if h.sessions == nil {
+		h.sessions = map[string][]helper.Session{}
+	}
+	h.sessions[socket] = append(h.sessions[socket], s)
+	return s, nil
+}
+
+func (h *fakeHelper) Sessions(_ context.Context, socket string) ([]helper.Session, error) {
+	if h.silent || !h.alive(socket) {
+		return nil, helper.ErrUnreachable
+	}
+	return h.sessions[socket], nil
+}
+
+func (h *fakeHelper) find(socket, ref string) (int, error) {
+	if h.silent || !h.alive(socket) {
+		return 0, helper.ErrUnreachable
+	}
+	for i, s := range h.sessions[socket] {
+		if s.ID == ref || s.Name == ref {
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("%w: no such session: %q", helper.ErrRefused, ref)
+}
+
+func (h *fakeHelper) RemoveSession(_ context.Context, socket, ref string) (helper.Session, error) {
+	i, err := h.find(socket, ref)
+	if err != nil {
+		return helper.Session{}, err
+	}
+	s := h.sessions[socket][i]
+	s.State, s.ExitCode, s.Signal, s.EndedAt = helper.SessionEnded, 129, "hangup", "2026-01-02T03:05:05Z"
+	h.sessions[socket] = append(h.sessions[socket][:i], h.sessions[socket][i+1:]...)
+	return s, nil
+}
+
+func (h *fakeHelper) Attach(_ context.Context, socket, ref string) (stream.Conn, error) {
+	if _, err := h.find(socket, ref); err != nil {
+		return nil, err
+	}
+	near, far := stream.Pair()
+	h.far = far
+	return near, nil
+}
+
+func TestSessions(t *testing.T) {
+	fx := setup(t)
+	fx.create(t, "name: web")
+	fx.create(t, "name: api")
+
+	// No command means a shell. The request is passed on, the kind is
+	// Habitat's to decide.
+	s, err := fx.m.SessionStart(ctx, "web", api.SessionRequest{Name: "main", Term: "xterm-256color", Rows: 40, Cols: 120})
+	if err != nil || s.ID != "1" || s.Environment != "web" || s.Kind != SessionShell || s.Name != "main" || s.State != helper.SessionRunning {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	if got := fx.hp.started[0]; got.Kind != SessionShell || got.Term != "xterm-256color" || got.Rows != 40 || got.Cols != 120 || len(got.Argv) != 0 {
+		t.Errorf("request = %+v", got)
+	}
+	s, err = fx.m.SessionStart(ctx, "api", api.SessionRequest{Argv: []string{"make", "watch"}, Term: "bad term;"})
+	if err != nil || s.Kind != SessionCommand || s.Command != "make watch" || s.Environment != "api" {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	// A terminal type that cannot be used is left out.
+	if got := fx.hp.started[1]; got.Term != "" {
+		t.Errorf("term = %q", got.Term)
+	}
+
+	one, err := fx.m.Sessions(ctx, "web")
+	if err != nil || len(one) != 1 || one[0].Name != "main" {
+		t.Errorf("%+v, %v", one, err)
+	}
+	all, err := fx.m.Sessions(ctx, "")
+	if err != nil || len(all) != 2 {
+		t.Errorf("%+v, %v", all, err)
+	}
+
+	// Each Environment has its own sessions.
+	if _, err := fx.m.SessionAttach(ctx, "api", "main"); !errors.Is(err, api.ErrInvalid) || !strings.Contains(err.Error(), "no such session") {
+		t.Errorf("attach across environments: %v", err)
+	}
+	conn, err := fx.m.SessionAttach(ctx, "web", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Send(ctx, stream.Frame{Type: stream.Input, Data: []byte("hi")})
+	if f, err := fx.hp.far.Recv(ctx); err != nil || string(f.Data) != "hi" {
+		t.Errorf("%+v, %v", f, err)
+	}
+	conn.Close()
+
+	gone, err := fx.m.SessionRemove(ctx, "web", "1")
+	if err != nil || gone.State != helper.SessionEnded || gone.ExitCode != 129 || gone.Signal != "hangup" {
+		t.Errorf("%+v, %v", gone, err)
+	}
+}
+
+func TestSessionRefusals(t *testing.T) {
+	fx := setup(t)
+	fx.create(t, "name: web")
+	for want, do := range map[string]func() error{
+		"a session name is": func() error {
+			_, err := fx.m.SessionStart(ctx, "web", api.SessionRequest{Name: "Bad Name"})
+			return err
+		},
+		"no command given": func() error {
+			_, err := fx.m.SessionStart(ctx, "web", api.SessionRequest{Argv: []string{""}})
+			return err
+		},
+		"is not a session ID or name": func() error {
+			_, err := fx.m.SessionAttach(ctx, "web", "../../etc")
+			return err
+		},
+		"not a session ID or name": func() error {
+			_, err := fx.m.SessionRemove(ctx, "web", "A B")
+			return err
+		},
+	} {
+		if err := do(); !errors.Is(err, api.ErrInvalid) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", want, err)
+		}
+	}
+	if len(fx.hp.started) != 0 {
+		t.Error("a refused request reached the helper")
+	}
+	if _, err := fx.m.Sessions(ctx, "nope"); !errors.Is(err, api.ErrNotFound) {
+		t.Errorf("unknown environment: %v", err)
+	}
+
+	// A stopped Environment has no sessions to offer, and says why.
+	if _, err := fx.m.Stop(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	for name, do := range map[string]func() error{
+		"start":  func() error { _, err := fx.m.SessionStart(ctx, "web", api.SessionRequest{}); return err },
+		"list":   func() error { _, err := fx.m.Sessions(ctx, "web"); return err },
+		"attach": func() error { _, err := fx.m.SessionAttach(ctx, "web", "1"); return err },
+		"remove": func() error { _, err := fx.m.SessionRemove(ctx, "web", "1"); return err },
+	} {
+		if err := do(); !errors.Is(err, api.ErrConflict) || !strings.Contains(err.Error(), "is not running") {
+			t.Errorf("%s on a stopped environment: %v", name, err)
+		}
+	}
+	// The list of everything simply leaves it out.
+	if all, err := fx.m.Sessions(ctx, ""); err != nil || len(all) != 0 {
+		t.Errorf("%+v, %v", all, err)
+	}
+}
+
+// What a helper says about its sessions is shown on the user's terminal, and
+// a program in the Environment can answer in the helper's place.
+func TestSessionListIsCleaned(t *testing.T) {
+	fx := setup(t)
+	socket := fx.m.socket(fx.create(t, "name: web").ID)
+	fx.hp.sessions = map[string][]helper.Session{socket: {
+		{ID: "1", State: helper.SessionRunning, Kind: "shell", Name: "ok", Argv: []string{"sh"}, StartedAt: "2026-01-02T03:04:05Z", Attached: -4},
+		{ID: "2", State: helper.SessionRunning, Kind: "sh\x1b[2J", Name: "evil\x1b]0;x\a", Argv: []string{"a\x1b[31m", "b\nc"}, StartedAt: "yesterday\x1b"},
+		{ID: "../3", State: helper.SessionRunning},
+		{ID: "4", State: "\x1b[2Jrunning"},
+		{ID: "5", State: helper.SessionEnded, ExitCode: 99999, Signal: strings.Repeat("s", 500), Argv: []string{strings.Repeat("x", 5000)}},
+	}}
+	for i := 0; i < 500; i++ {
+		fx.hp.sessions[socket] = append(fx.hp.sessions[socket], helper.Session{ID: fmt.Sprint(100 + i), State: helper.SessionRunning})
+	}
+	list, err := fx.m.Sessions(ctx, "web")
+	if err != nil || len(list) != maxListed {
+		t.Fatalf("%d sessions, %v", len(list), err)
+	}
+	if list[0].Attached != 0 || list[0].Name != "ok" {
+		t.Errorf("%+v", list[0])
+	}
+	if s := list[1]; s.ID != "2" || s.Name != "" || s.Kind != "sh?[2J" || s.Command != "a?[31m b?c" || s.StartedAt != "" {
+		t.Errorf("%+v", s)
+	}
+	if s := list[2]; s.ID != "5" || s.ExitCode != 255 || len(s.Signal) > 40 || len(s.Command) > 210 {
+		t.Errorf("%+v", s)
 	}
 }

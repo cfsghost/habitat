@@ -88,6 +88,75 @@ const (
 	MaxStdin           = 1 << 20
 )
 
+// SessionRequest is the body of POST /v1/sessions: start a program on a
+// terminal of its own and keep it running, whether or not anyone is attached.
+type SessionRequest struct {
+	// Name is optional and must be unique among the running sessions.
+	Name string `json:"name,omitempty"`
+	// Kind is a label Habitat chooses, such as "shell". The helper stores it
+	// and gives it no meaning.
+	Kind string `json:"kind"`
+	// Argv is the program. Empty means the user's login shell.
+	Argv []string `json:"argv,omitempty"`
+	// Dir is the working directory. Empty means the helper's own, which is the
+	// Environment's workspace.
+	Dir string `json:"dir,omitempty"`
+	// Env is added to the helper's environment.
+	Env map[string]string `json:"env,omitempty"`
+	// Term is the terminal type, the value of TERM. Empty means DefaultTerm.
+	Term string `json:"term,omitempty"`
+	// Rows and Cols are the first size of the terminal. 0 means 24 by 80.
+	Rows uint16 `json:"rows,omitempty"`
+	Cols uint16 `json:"cols,omitempty"`
+}
+
+// Session states.
+const (
+	SessionRunning = "running"
+	SessionEnded   = "ended"
+)
+
+// Session is one session as the helper reports it.
+type Session struct {
+	// ID is a number counted from 1 for each start of the container.
+	ID    string   `json:"id"`
+	Name  string   `json:"name,omitempty"`
+	Kind  string   `json:"kind"`
+	Argv  []string `json:"argv"`
+	State string   `json:"state"`
+	PID   int      `json:"pid"`
+	// ExitCode and Signal are set once the session has ended, as in ExecResult.
+	ExitCode  int    `json:"exitCode"`
+	Signal    string `json:"signal,omitempty"`
+	StartedAt string `json:"startedAt"`
+	EndedAt   string `json:"endedAt,omitempty"`
+	// Attached is how many terminals are connected right now.
+	Attached int `json:"attached"`
+}
+
+// Sessions live in the helper's memory and end with the container.
+//
+// GET    /v1/sessions               every session, oldest first
+// POST   /v1/sessions               start one
+// DELETE /v1/sessions/{ref}         end a running one, or forget an ended one
+// GET    /v1/sessions/{ref}/attach  WebSocket carrying stream frames
+//
+// {ref} is a session's ID or its name. When a session ends, the processes it
+// started are ended with it, found the same way as for exec.
+const (
+	// SessionIDVar marks the processes of one session, as ExecIDVar does for
+	// a command.
+	SessionIDVar = "HABITAT_SESSION_ID"
+	DefaultTerm  = "xterm-256color"
+	// MaxSessions is how many sessions may run at once in one Environment.
+	MaxSessions = 32
+	// KeptSessions is how many ended sessions stay listed.
+	KeptSessions = 16
+	// ReplaySize is how much of a session's most recent output is kept, and
+	// shown again to a terminal that attaches.
+	ReplaySize = 256 << 10
+)
+
 // Error is the body of every non-2xx response.
 type Error struct {
 	Message string `json:"error"`

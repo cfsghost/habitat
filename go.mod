@@ -3,7 +3,9 @@ module github.com/cfsghost/habitat
 go 1.26.2
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/containerd/errdefs v1.0.0
+	github.com/creack/pty v1.1.24
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
 	go.yaml.in/yaml/v3 v3.0.6

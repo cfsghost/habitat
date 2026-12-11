@@ -17,6 +17,7 @@ import (
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
+	"github.com/cfsghost/habitat/internal/stream"
 )
 
 // Labels on every container Habitat creates for an Environment.
@@ -60,6 +61,10 @@ type Runtime interface {
 type Helper interface {
 	Info(ctx context.Context, socket string) (helper.Info, error)
 	Exec(ctx context.Context, socket string, req helper.ExecRequest) (helper.ExecResult, error)
+	StartSession(ctx context.Context, socket string, req helper.SessionRequest) (helper.Session, error)
+	Sessions(ctx context.Context, socket string) ([]helper.Session, error)
+	RemoveSession(ctx context.Context, socket, ref string) (helper.Session, error)
+	Attach(ctx context.Context, socket, ref string) (stream.Conn, error)
 }
 
 // Config is the Manager's configuration.
@@ -250,19 +255,12 @@ func (m *Manager) Exec(ctx context.Context, name string, req api.ExecRequest) (a
 	}
 	// The Environment's lock is not held: a long command must not block a
 	// stop, which simply ends it.
-	if m.observe(ctx, &e).Phase != PhaseRunning {
-		return none, fmt.Errorf("%w: environment %q is not running (%s). Start it with: habitat env start %s", api.ErrConflict, name, e.Phase, name)
+	if err := m.mustRun(ctx, &e); err != nil {
+		return none, err
 	}
 	res, err := m.hp.Exec(ctx, m.socket(e.ID), helper.ExecRequest{Argv: req.Argv, TimeoutSeconds: req.TimeoutSeconds})
-	switch {
-	case errors.Is(err, helper.ErrRefused):
-		return none, fmt.Errorf("%w: %v", api.ErrInvalid, err)
-	case errors.Is(err, helper.ErrUnreachable):
-		return none, fmt.Errorf("%w: the helper in environment %q does not answer. Rebuild it with: habitat env rebuild %s (%v)", api.ErrConflict, name, name, err)
-	case errors.Is(err, helper.ErrProtocol):
-		return none, fmt.Errorf("%w: %v", api.ErrConflict, err)
-	case err != nil:
-		return none, err
+	if err != nil {
+		return none, helperError(name, err)
 	}
 	// Field by field: the reply comes from inside the Environment.
 	return api.ExecResult{
@@ -653,6 +651,28 @@ func (m *Manager) waitForHelper(ctx context.Context, e *store.Environment, id st
 }
 
 // socket is the path of the Environment's helper socket as Habitat sees it.
+// mustRun refuses work that needs the Environment's helper when the
+// Environment is not running.
+func (m *Manager) mustRun(ctx context.Context, e *store.Environment) error {
+	if m.observe(ctx, e).Phase != PhaseRunning {
+		return fmt.Errorf("%w: environment %q is not running (%s). Start it with: habitat env start %s", api.ErrConflict, e.Name, e.Phase, e.Name)
+	}
+	return nil
+}
+
+// helperError turns a failure of the helper into one the API can report.
+func helperError(name string, err error) error {
+	switch {
+	case errors.Is(err, helper.ErrRefused):
+		return fmt.Errorf("%w: %v", api.ErrInvalid, err)
+	case errors.Is(err, helper.ErrUnreachable):
+		return fmt.Errorf("%w: the helper in environment %q does not answer. Rebuild it with: habitat env rebuild %s (%v)", api.ErrConflict, name, name, err)
+	case errors.Is(err, helper.ErrProtocol):
+		return fmt.Errorf("%w: %v", api.ErrConflict, err)
+	}
+	return err
+}
+
 func (m *Manager) socket(id string) string {
 	return filepath.Join(m.dir(id), "run", helper.SocketName)
 }

@@ -71,6 +71,43 @@ type ExecResult struct {
 	StderrTruncated bool   `json:"stderrTruncated,omitempty"`
 }
 
+// SessionRequest is the body of POST /v1/environments/{name}/sessions: start
+// a program on a terminal of its own in the Environment. It keeps running
+// whether or not a terminal is attached.
+type SessionRequest struct {
+	// Name is optional. A session can be referred to by it instead of its ID.
+	Name string `json:"name,omitempty"`
+	// Argv is the program. Empty means a shell.
+	Argv []string `json:"argv,omitempty"`
+	// Term, Rows and Cols describe the terminal of whoever starts it.
+	Term string `json:"term,omitempty"`
+	Rows uint16 `json:"rows,omitempty"`
+	Cols uint16 `json:"cols,omitempty"`
+}
+
+// Session is one session. Sessions end with their Environment's container.
+type Session struct {
+	Environment string `json:"environment"`
+	// ID is a number counted from 1 for each start of the container.
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+	// Kind is "shell" or "command".
+	Kind    string `json:"kind"`
+	Command string `json:"command"`
+	// State is "running" or "ended".
+	State     string `json:"state"`
+	ExitCode  int    `json:"exitCode"`
+	Signal    string `json:"signal,omitempty"`
+	StartedAt string `json:"startedAt"`
+	EndedAt   string `json:"endedAt,omitempty"`
+	// Attached is how many terminals are connected right now.
+	Attached int `json:"attached"`
+}
+
+// A session's terminal is reached with a WebSocket on
+// GET /v1/environments/{name}/sessions/{session}/attach, which carries the
+// frames of package stream.
+
 // Errors that decide the HTTP status of a failed request. Wrap them with %w.
 var (
 	ErrNotFound = errors.New("not found")

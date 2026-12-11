@@ -23,6 +23,20 @@ import (
 // Server is the helper's side of the protocol.
 type Server struct {
 	Log *slog.Logger
+
+	sess sessions
+	mu   sync.Mutex
+	ctx  context.Context // set by Serve
+}
+
+// base is the context that lasts as long as the helper serves.
+func (s *Server) base() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
 }
 
 // Handler returns the HTTP handler.
@@ -30,11 +44,15 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /info", s.handleInfo)
 	mux.HandleFunc("POST /v1/exec", s.handleExec)
+	mux.HandleFunc("GET /v1/sessions", s.handleSessionList)
+	mux.HandleFunc("POST /v1/sessions", s.handleSessionStart)
+	mux.HandleFunc("DELETE /v1/sessions/{ref}", s.handleSessionRemove)
+	mux.HandleFunc("GET /v1/sessions/{ref}/attach", s.handleSessionAttach)
 	return mux
 }
 
-// Serve listens on the socket until ctx is cancelled. Commands still running
-// then are ended. A socket file left by an earlier run is replaced.
+// Serve listens on the socket until ctx is cancelled. Commands and sessions
+// still running then are ended. A socket file left by an earlier run is replaced.
 func (s *Server) Serve(ctx context.Context, socket string) error {
 	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove old socket: %w", err)
@@ -46,6 +64,9 @@ func (s *Server) Serve(ctx context.Context, socket string) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", socket, err)
 	}
+	s.mu.Lock()
+	s.ctx = ctx
+	s.mu.Unlock()
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -63,6 +84,7 @@ func (s *Server) Serve(ctx context.Context, socket string) error {
 	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	srv.Shutdown(shut)
+	s.sess.endAll()
 	os.Remove(socket)
 	return nil
 }

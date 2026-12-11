@@ -31,6 +31,19 @@ bin/habitat env exec web -- git status   # run one command in the Environment an
 bin/habitat env delete web --yes         # removes the container and all of the Environment's data
 ```
 
-A manifest supports `name`, `description`, `image`, `agents` and `resources` (`cpus`, `memory`) so far. There is no command to enter an Environment yet (milestone 1a.5); until then use `docker exec -it habitat-env-web bash`. After rebuilding the `habitat:dev` image, run `bin/habitat up --recreate` to use it; running Environments are kept.
+Sessions (a shell, or a command, on a terminal of its own that keeps running when you leave):
+
+```sh
+bin/habitat session start web                      # a shell in the Environment, attached
+bin/habitat session start web --name build -- make watch
+bin/habitat session start web --detach             # start without attaching
+bin/habitat session list                           # all Environments, or: session list web
+bin/habitat session attach web 1                   # by ID or by name
+bin/habitat session stop web build
+```
+
+While attached, Ctrl-] then `d` leaves the session running, and Ctrl-] twice sends a Ctrl-] to the program. Closing the terminal also leaves it running. Sessions survive restarts of the Habitat container and end when their Environment stops. Starting Claude Code in a session is milestone 1a.6.
+
+A manifest supports `name`, `description`, `image`, `agents` and `resources` (`cpus`, `memory`) so far. After rebuilding the `habitat:dev` image, run `bin/habitat up --recreate` to use it; running Environments are kept.
 
 The CLI reads `HABITAT_IMAGE`, `HABITAT_CONTAINER`, `HABITAT_VOLUME`, and `HABITAT_DOCKER_SOCKET`. The last one is the path of the Docker engine's socket, which is mounted into the Habitat container. On Linux it defaults to the socket the `docker` command is using (so rootless Docker works). Elsewhere it defaults to `/var/run/docker.sock`. Run `bin/habitat help` for the list.

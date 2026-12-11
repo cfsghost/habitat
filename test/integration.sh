@@ -191,17 +191,60 @@ i=0; until [ "$(phase web)" = Running ] && docker inspect "$ENV" >/dev/null 2>&1
   i=$((i+1)); [ $i -lt 30 ] || fail "web did not come back"; sleep 1
 done
 
+step "a session keeps running with nobody attached"
+running() { inside sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null; echo; done' | grep -c -- "$1" || true; }
+attached() { docker exec "$RUN" sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null; echo; done' | grep -c 'ctl session' || true; }
+$H session start web --detach --name main >/dev/null
+$H session list | grep -q 'web  *1  *main  *shell  *running' || fail "the session is not listed: $($H session list)"
+out=$( (printf 'echo first-$((40+2)); KEPT=yes\n'; sleep 2) | $H session attach web main 2>&1)
+case "$out" in *first-42*"left session main running"*) ;; *) fail "attach did not show the session: $out";; esac
+$H session list web | grep -q 'main  *shell  *running  *0 ' || fail "the session did not survive being left: $($H session list web)"
+
+step "a session can be returned to after Habitat restarts"
+$H up --recreate >/dev/null
+out=$( (printf 'echo again-$KEPT\n'; sleep 2) | $H session attach web 1 2>&1)
+case "$out" in *first-42*again-yes*) ;; *) fail "the session was not the same one, or its earlier output was not shown: $out";; esac
+
+step "a client that is killed leaves nothing attached"
+# Only the docker client that this run's own command started is killed: it is
+# found as a child of that command, never by what its command line looks like.
+sleep 30 | $H session attach web main >/dev/null 2>&1 &
+mine=$!
+i=0; until [ "$(attached)" = 1 ]; do i=$((i+1)); [ $i -lt 20 ] || fail "attach did not start"; sleep 0.5; done
+client=$(pgrep -P "$mine" -x docker || true)
+case "$client" in ''|*[!0-9]*) fail "expected one docker client under this run's command, found: '$client'";; esac
+kill -9 "$client"
+wait "$mine" 2>/dev/null || true
+i=0; until [ "$(attached)" = 0 ]; do i=$((i+1)); [ $i -lt 50 ] || fail "the command in the Habitat container outlived its client"; sleep 0.5; done
+$H session list web | grep -q 'main  *shell  *running  *0 ' || fail "the session did not survive its client: $($H session list web)"
+
+step "the end of a session is reported, with its exit code"
+code=0; (printf 'exit 7\n'; sleep 2) | $H session attach web main >/dev/null 2>&1 || code=$?
+[ "$code" = 7 ] || fail "attach ended with $code, expected the session's 7"
+$H session list web | grep -q 'ended (7)' || fail "the ended session is not listed as such"
+expect_fail "no such session" $H session attach web nope
+expect_fail "session name" $H session start web --detach --name 'Not A Name'
+
+step "stopping a session ends what it started"
+$H session start web -d --name bg -- sh -c 'sleep 4242 & sleep 4243' >/dev/null
+i=0; until [ "$(running '^sleep 424')" = 2 ]; do i=$((i+1)); [ $i -lt 20 ] || fail "the session's command is not running"; sleep 0.5; done
+$H session stop web bg | grep -q 'ended by signal' || fail "stop did not report the end"
+i=0; until [ "$(running '^sleep 424')" = 0 ]; do i=$((i+1)); [ $i -lt 20 ] || fail "a stopped session left processes behind"; sleep 0.5; done
+
 step "stop and start"
 $H env stop web >/dev/null
 expect_phase web Stopped
 if docker inspect "$ENV" >/dev/null 2>&1; then fail "stop left the container"; fi
 expect_fail "env start web" $H env exec web -- true
+expect_fail "is not running" $H session list web
+expect_fail "is not running" $H session start web --detach
 $H up --recreate >/dev/null
 sleep 2
 expect_phase web Stopped
 if docker inspect "$ENV" >/dev/null 2>&1; then fail "a stopped environment was started by a restart of Habitat"; fi
 $H env start web >/dev/null
 [ "$(inside cat /workspace/web/file)" = w ] || fail "workspace lost after stop and start"
+$H session list web | grep -q 'No sessions' || fail "sessions outlived their container: $($H session list web)"
 
 step "an image with its own entrypoint still runs the helper"
 printf 'FROM habitat-base:dev\nENTRYPOINT ["/bin/sh", "-c", "echo custom entrypoint; exit 3"]\nCMD ["custom-command"]\n' \

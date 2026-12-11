@@ -1,0 +1,547 @@
+package helper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/cfsghost/habitat/internal/stream"
+)
+
+// screen reads a session's stream in the background.
+type screen struct {
+	t    *testing.T
+	conn stream.Conn
+	got  chan stream.Frame
+	text strings.Builder
+}
+
+func attach(t *testing.T, c *Client, ref string) *screen {
+	t.Helper()
+	conn, err := c.Attach(bg, ref)
+	if err != nil {
+		t.Fatalf("attach %s: %v", ref, err)
+	}
+	s := &screen{t: t, conn: conn, got: make(chan stream.Frame, 1024)}
+	go func() {
+		defer close(s.got)
+		for {
+			f, err := conn.Recv(bg)
+			if err != nil {
+				return
+			}
+			s.got <- f
+		}
+	}()
+	t.Cleanup(func() { conn.Close() })
+	return s
+}
+
+func (s *screen) typeIn(text string) {
+	s.t.Helper()
+	if err := s.conn.Send(bg, stream.Frame{Type: stream.Input, Data: []byte(text)}); err != nil {
+		s.t.Fatalf("send: %v", err)
+	}
+}
+
+// waitFor reads until the output so far contains want.
+func (s *screen) waitFor(want string) {
+	s.t.Helper()
+	deadline := time.After(10 * time.Second)
+	for !strings.Contains(s.text.String(), want) {
+		select {
+		case f, ok := <-s.got:
+			if !ok || f.Type == stream.Exit {
+				s.t.Fatalf("the stream ended before %q appeared. Output: %q", want, tail(s.text.String()))
+			}
+			s.text.Write(f.Data)
+		case <-deadline:
+			s.t.Fatalf("%q did not appear. Output: %q", want, tail(s.text.String()))
+		}
+	}
+}
+
+// waitExit reads until the stream's last frame.
+func (s *screen) waitExit() stream.Status {
+	s.t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case f, ok := <-s.got:
+			if !ok {
+				s.t.Fatalf("the stream ended without saying why. Output: %q", s.text.String())
+			}
+			if f.Type == stream.Exit {
+				st, err := f.Status()
+				if err != nil {
+					s.t.Fatal(err)
+				}
+				return st
+			}
+			s.text.Write(f.Data)
+		case <-deadline:
+			s.t.Fatalf("the stream did not end. Output: %q", s.text.String())
+		}
+	}
+}
+
+// tail keeps a failure message readable.
+func tail(s string) string {
+	if len(s) > 400 {
+		return "..." + s[len(s)-400:]
+	}
+	return s
+}
+
+func shell(name string) SessionRequest {
+	return SessionRequest{Name: name, Kind: "shell", Argv: []string{"sh"}, Env: map[string]string{"PS1": "$ "}}
+}
+
+func stateOf(t *testing.T, c *Client, id string) Session {
+	t.Helper()
+	all, err := c.Sessions(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range all {
+		if s.ID == id {
+			return s
+		}
+	}
+	return Session{}
+}
+
+func waitState(t *testing.T, c *Client, id, state string) Session {
+	t.Helper()
+	for i := 0; i < 500; i++ {
+		if s := stateOf(t, c, id); s.State == state {
+			return s
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("session %s did not become %s: %+v", id, state, stateOf(t, c, id))
+	return Session{}
+}
+
+// The whole point: a session outlives the terminals attached to it, and a
+// terminal that attaches later sees what was on the screen.
+func TestSessionOutlivesItsTerminals(t *testing.T) {
+	c := NewClient(serve(t))
+	s, err := c.StartSession(bg, shell("work"))
+	if err != nil || s.ID != "1" || s.State != SessionRunning || s.PID == 0 || s.Kind != "shell" {
+		t.Fatalf("%+v, %v", s, err)
+	}
+
+	first := attach(t, c, "1")
+	first.typeIn("echo one-$((40+2)); KEPT=in-memory\n")
+	first.waitFor("one-42")
+	if got := waitAttached(t, c, "1", 1); got.Attached != 1 {
+		t.Errorf("attached = %d", got.Attached)
+	}
+	first.conn.Close()
+	waitAttached(t, c, "1", 0)
+	if got := stateOf(t, c, "1"); got.State != SessionRunning || !alive(s.PID) {
+		t.Fatalf("the session ended with its terminal: %+v", got)
+	}
+
+	// By name this time. The earlier screen comes first, and the shell is the
+	// same process, with what it had in memory.
+	second := attach(t, c, "work")
+	second.waitFor("one-42")
+	second.typeIn("echo $KEPT; exit 3\n")
+	second.waitFor("in-memory")
+	if st := second.waitExit(); !st.Ended || st.ExitCode != 3 {
+		t.Errorf("exit = %+v", st)
+	}
+	if got := waitState(t, c, "1", SessionEnded); got.ExitCode != 3 || got.EndedAt == "" {
+		t.Errorf("%+v", got)
+	}
+
+	// An ended session can still be looked at, then forgotten.
+	third := attach(t, c, "1")
+	if st := third.waitExit(); !st.Ended || st.ExitCode != 3 || !strings.Contains(third.text.String(), "one-42") {
+		t.Errorf("exit = %+v, output %q", st, third.text.String())
+	}
+	if _, err := c.RemoveSession(bg, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := c.Sessions(bg); len(all) != 0 {
+		t.Errorf("still listed: %+v", all)
+	}
+}
+
+func waitAttached(t *testing.T, c *Client, id string, n int) Session {
+	t.Helper()
+	for i := 0; i < 500; i++ {
+		if s := stateOf(t, c, id); s.Attached == n {
+			return s
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("session %s: attached never became %d", id, n)
+	return Session{}
+}
+
+func TestSessionHasARealTerminal(t *testing.T) {
+	c := NewClient(serve(t))
+	dir := t.TempDir()
+	req := shell("")
+	req.Dir, req.Term, req.Rows, req.Cols = dir, "vt100", 30, 100
+	req.Env["EXTRA"] = "given"
+	if _, err := c.StartSession(bg, req); err != nil {
+		t.Fatal(err)
+	}
+	s := attach(t, c, "1")
+	s.typeIn("test -t 0 && test -t 1 && echo tty-$TERM-$EXTRA; stty size; pwd -P\n")
+	s.waitFor("tty-vt100-given")
+	s.waitFor("30 100")
+	s.waitFor(strings.TrimPrefix(dir, "/private"))
+
+	// The terminal follows the size of the user's.
+	if err := s.conn.Send(bg, stream.ResizeFrame(41, 132)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; ; i++ {
+		s.typeIn("stty size\n")
+		time.Sleep(50 * time.Millisecond)
+		select {
+		case f := <-s.got:
+			s.text.Write(f.Data)
+		default:
+		}
+		if strings.Contains(s.text.String(), "41 132") {
+			break
+		}
+		if i > 100 {
+			t.Fatalf("the size did not change: %q", s.text.String())
+		}
+	}
+
+	// Ctrl-C reaches the program in front, not the shell.
+	s.typeIn(`sh -c 'trap "echo interrupted-$((6*7))" INT; sleep 300'; echo shell-still-here` + "\n")
+	time.Sleep(300 * time.Millisecond)
+	s.typeIn("\x03")
+	s.waitFor("interrupted-42")
+	s.typeIn("echo alive-$((2+3))\n")
+	s.waitFor("alive-5")
+}
+
+func TestSessionsShareOneScreen(t *testing.T) {
+	c := NewClient(serve(t))
+	if _, err := c.StartSession(bg, shell("")); err != nil {
+		t.Fatal(err)
+	}
+	a, b := attach(t, c, "1"), attach(t, c, "1")
+	waitAttached(t, c, "1", 2)
+	a.typeIn("echo both-$((1+1))\n")
+	a.waitFor("both-2")
+	b.waitFor("both-2")
+}
+
+func TestRemoveEndsARunningSession(t *testing.T) {
+	c := NewClient(serve(t))
+	// A program that ignores the polite request is ended anyway.
+	for i, script := range []string{`sleep 300`, `trap "" HUP TERM INT; while :; do sleep 1; done`} {
+		id := fmt.Sprint(i + 1)
+		s, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"sh", "-c", script}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scr := attach(t, c, id)
+		time.Sleep(200 * time.Millisecond)
+		got, err := c.RemoveSession(bg, id)
+		if err != nil || got.State != SessionEnded || got.Signal == "" {
+			t.Errorf("%s: %+v, %v", script, got, err)
+		}
+		if st := scr.waitExit(); !st.Ended || st.Signal == "" {
+			t.Errorf("%s: the terminal was told %+v", script, st)
+		}
+		waitGone(t, "the session's program", s.PID)
+	}
+}
+
+func TestSessionRefusals(t *testing.T) {
+	c := NewClient(serve(t))
+	if _, err := c.StartSession(bg, shell("dup")); err != nil {
+		t.Fatal(err)
+	}
+	for name, req := range map[string]SessionRequest{
+		"a running session is already named": shell("dup"),
+		"a session name is":                  shell("Not Valid"),
+		"invalid session kind":               {Argv: []string{"sh"}},
+		"invalid terminal type":              {Kind: "shell", Argv: []string{"sh"}, Term: "x;rm"},
+		"executable file not found":          {Kind: "command", Argv: []string{"habitat-no-such-program"}},
+		"no command given":                   {Kind: "command", Argv: []string{""}},
+	} {
+		if _, err := c.StartSession(bg, req); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := c.Attach(bg, "nope"); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "no such session") {
+		t.Errorf("attach: %v", err)
+	}
+	if _, err := c.RemoveSession(bg, "9"); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "no such session") {
+		t.Errorf("remove: %v", err)
+	}
+	// A failed start uses no ID.
+	if s, err := c.StartSession(bg, shell("")); err != nil || s.ID != "2" {
+		t.Errorf("%+v, %v", s, err)
+	}
+}
+
+// A name can be used again once its session has ended, and then means the
+// running one.
+func TestSessionNamePrefersTheRunningOne(t *testing.T) {
+	c := NewClient(serve(t))
+	c.StartSession(bg, SessionRequest{Name: "job", Kind: "command", Argv: []string{"true"}})
+	waitState(t, c, "1", SessionEnded)
+	if _, err := c.StartSession(bg, SessionRequest{Name: "job", Kind: "command", Argv: []string{"sleep", "300"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.RemoveSession(bg, "job"); err != nil || got.ID != "2" {
+		t.Errorf("%+v, %v", got, err)
+	}
+}
+
+func TestOnlySoManySessions(t *testing.T) {
+	c := NewClient(serve(t))
+	for i := 0; i < MaxSessions; i++ {
+		if _, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"sleep", "300"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.StartSession(bg, shell("")); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "most allowed") {
+		t.Errorf("%v", err)
+	}
+	// Ended sessions do not count, and only the newest of them stay listed.
+	for i := 1; i <= MaxSessions; i++ {
+		if _, err := c.RemoveSession(bg, fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.StartSession(bg, shell("")); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := c.Sessions(bg)
+	if len(all) != KeptSessions+1 || all[0].ID != fmt.Sprint(MaxSessions-KeptSessions+1) {
+		t.Errorf("%d listed, the oldest is %s", len(all), all[0].ID)
+	}
+}
+
+// Only the most recent output is kept, and the replay starts on a whole line.
+func TestReplayIsBounded(t *testing.T) {
+	c := NewClient(serve(t))
+	_, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"sh", "-c",
+		`i=0; while [ $i -lt 40000 ]; do echo "line-$i-xxxxxxxxxxxxxxxx"; i=$((i+1)); done; echo last-line; sleep 300`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := attach(t, c, "1")
+	probe.waitFor("last-line")
+	probe.conn.Close()
+
+	conn, err := c.Attach(bg, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var text strings.Builder
+	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+	defer cancel()
+	for !strings.Contains(text.String(), "last-line") {
+		f, err := conn.Recv(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text.Write(f.Data)
+	}
+	if n := text.Len(); n > ReplaySize || n < ReplaySize/2 {
+		t.Errorf("replayed %d bytes", n)
+	}
+	if !strings.HasPrefix(text.String(), "line-") {
+		t.Errorf("the replay starts in the middle of a line: %q", text.String()[:40])
+	}
+}
+
+// A terminal that stops reading is dropped. The program and the other
+// terminals are not held up.
+func TestSlowTerminalIsDropped(t *testing.T) {
+	old := stallLimit
+	stallLimit = 300 * time.Millisecond
+	defer func() { stallLimit = old }()
+	c := NewClient(serve(t))
+	if _, err := c.StartSession(bg, shell("")); err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := c.Attach(bg, "1") // never read from
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stuck.Close()
+	waitAttached(t, c, "1", 1)
+	ok := attach(t, c, "1")
+	ok.typeIn("i=0; while [ $i -lt 100000 ]; do echo fill-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo finished\n")
+	ok.waitFor("\nfinished")
+	if got := waitAttached(t, c, "1", 1); got.State != SessionRunning {
+		t.Errorf("%+v", got)
+	}
+	// The stuck terminal's connection is closed, not left waiting for it to
+	// read again: before long it can no longer send anything either.
+	deadline := time.Now().Add(10 * time.Second)
+	for stuck.Send(bg, stream.Frame{Type: stream.Resize, Data: []byte{0, 24, 0, 80}}) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the connection of a terminal that was dropped is still open")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// stuckConn is a terminal whose connection takes nothing more: a write to it
+// returns only when the connection is closed.
+type stuckConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *stuckConn) Send(context.Context, stream.Frame) error { <-c.closed; return io.ErrClosedPipe }
+func (c *stuckConn) Recv(context.Context) (stream.Frame, error) {
+	<-c.closed
+	return stream.Frame{}, io.EOF
+}
+func (c *stuckConn) Close() error { c.once.Do(func() { close(c.closed) }); return nil }
+
+// A terminal that stopped taking output is let go of even while a write to
+// it is under way, which is when it happens.
+func TestAttachDoesNotStayStuckInAWrite(t *testing.T) {
+	old := stallLimit
+	stallLimit = 200 * time.Millisecond
+	defer func() { stallLimit = old }()
+	var ss sessions
+	defer ss.endAll()
+	info, err := ss.start(SessionRequest{Kind: "command", Argv: []string{"sh", "-c", "while :; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := ss.find(info.ID)
+	conn := &stuckConn{closed: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { defer close(done); s.attach(bg, conn) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("attach is still waiting for a terminal that takes nothing")
+	}
+	if got := s.snapshot(); got.Attached != 0 || got.State != SessionRunning {
+		t.Errorf("%+v", got)
+	}
+}
+
+// The same holds when nothing new is written: for the earlier output shown on
+// attach, with the session quiet or already over, and for the last frame.
+func TestAttachDoesNotStayStuckWithoutNewOutput(t *testing.T) {
+	old := stallLimit
+	stallLimit = 200 * time.Millisecond
+	defer func() { stallLimit = old }()
+	for name, script := range map[string]string{
+		"earlier output of an ended session": "echo earlier",
+		"earlier output of a quiet session":  "echo earlier; sleep 300",
+		"the last frame, with nothing else":  "true",
+	} {
+		var ss sessions
+		info, err := ss.start(SessionRequest{Kind: "command", Argv: []string{"sh", "-c", script}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, _ := ss.find(info.ID)
+		// Wait for the output to be there, and for the end where there is one.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			s.mu.Lock()
+			have := len(s.recent) > 0
+			s.mu.Unlock()
+			over := false
+			select {
+			case <-s.ended:
+				over = true
+			default:
+			}
+			if script == "true" && over || strings.HasSuffix(script, "300") && have || script == "echo earlier" && have && over {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the session did not get there", name)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		conn := &stuckConn{closed: make(chan struct{})}
+		done := make(chan struct{})
+		go func() { defer close(done); s.attach(bg, conn) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: attach is still waiting for a terminal that takes nothing", name)
+			conn.Close()
+		}
+		if got := s.snapshot(); got.Attached != 0 {
+			t.Errorf("%s: %+v", name, got)
+		}
+		ss.endAll()
+	}
+}
+
+// Ending sessions must not signal the PID of one that is already over: by
+// then it may belong to another process.
+func TestEndedSessionsAreNotSignalled(t *testing.T) {
+	var ss sessions
+	info, err := ss.start(SessionRequest{Kind: "command", Argv: []string{"true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := ss.find(info.ID)
+	select {
+	case <-s.ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the session did not end")
+	}
+	s.sig.Lock()
+	over := s.over
+	s.sig.Unlock()
+	if !over {
+		t.Fatal("an ended session can still be signalled")
+	}
+	// Stand in for a process that was given the old PID: this test's own
+	// process group would get the signal if one were sent.
+	s.cmd.Process.Pid = syscall.Getpgrp()
+	got := make(chan os.Signal, 4)
+	signal.Notify(got, syscall.SIGHUP, syscall.SIGWINCH)
+	defer signal.Stop(got)
+	s.end()
+	ss.endAll()
+	s.resize(30, 100, true)
+	if _, err := ss.remove(info.ID); err != nil {
+		t.Error(err)
+	}
+	select {
+	case sig := <-got:
+		t.Fatalf("%v was sent to the PID of a session that had ended", sig)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestStoppingTheHelperEndsItsSessions(t *testing.T) {
+	socket, stop := serveStop(t)
+	s, err := NewClient(socket).StartSession(bg, shell(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	waitGone(t, "the session's shell", s.PID)
+}

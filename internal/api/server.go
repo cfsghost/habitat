@@ -10,7 +10,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/cfsghost/habitat/internal/stream"
 
 	"github.com/cfsghost/habitat/internal/version"
 )
@@ -35,6 +40,16 @@ type Environments interface {
 	Rebuild(ctx context.Context, name string) (Environment, error)
 	Delete(ctx context.Context, name string) error
 	Exec(ctx context.Context, name string, req ExecRequest) (ExecResult, error)
+
+	// Sessions lists the sessions of one Environment, or of every running
+	// one when name is empty.
+	Sessions(ctx context.Context, name string) ([]Session, error)
+	SessionStart(ctx context.Context, name string, req SessionRequest) (Session, error)
+	// SessionRemove ends a running session, or forgets an ended one.
+	SessionRemove(ctx context.Context, name, session string) (Session, error)
+	// SessionAttach connects to a session's terminal. ctx bounds only the
+	// connecting.
+	SessionAttach(ctx context.Context, name, session string) (stream.Conn, error)
 }
 
 // Server serves the Habitat API.
@@ -43,6 +58,19 @@ type Server struct {
 	Docker       DockerInfo
 	Environments Environments
 	Log          *slog.Logger
+
+	mu  sync.Mutex
+	ctx context.Context // set by Serve
+}
+
+// base is the context that lasts as long as the server serves.
+func (s *Server) base() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
 }
 
 // Handler returns the HTTP handler for the API.
@@ -54,6 +82,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/environments/{name}", s.handleEnvGet)
 	mux.HandleFunc("DELETE /v1/environments/{name}", s.handleEnvDelete)
 	mux.HandleFunc("POST /v1/environments/{name}/exec", s.handleEnvExec)
+	mux.HandleFunc("GET /v1/sessions", s.handleSessionList)
+	mux.HandleFunc("GET /v1/environments/{name}/sessions", s.handleSessionList)
+	mux.HandleFunc("POST /v1/environments/{name}/sessions", s.handleSessionStart)
+	mux.HandleFunc("DELETE /v1/environments/{name}/sessions/{session}", s.handleSessionRemove)
+	mux.HandleFunc("GET /v1/environments/{name}/sessions/{session}/attach", s.handleSessionAttach)
 	mux.HandleFunc("POST /v1/environments/{name}/{action}", s.handleEnvAction)
 	return mux
 }
@@ -122,7 +155,57 @@ func (s *Server) handleEnvAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, env)
 }
 
-// statusOf maps an error to an HTTP status.
+func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Environments.Sessions(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleSessionStart(w http.ResponseWriter, r *http.Request) {
+	var req SessionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
+		return
+	}
+	sess, err := s.Environments.SessionStart(r.Context(), r.PathValue("name"), req)
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) handleSessionRemove(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.Environments.SessionRemove(r.Context(), r.PathValue("name"), r.PathValue("session"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+// handleSessionAttach joins the caller's WebSocket to the session's terminal
+// in the Environment and passes frames between them.
+func (s *Server) handleSessionAttach(w http.ResponseWriter, r *http.Request) {
+	// First, so that a refusal is an ordinary error response.
+	session, err := s.Environments.SessionAttach(r.Context(), r.PathValue("name"), r.PathValue("session"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		session.Close()
+		return
+	}
+	// The session itself is in the Environment and is not affected when this
+	// ends, for whatever reason.
+	stream.Pipe(s.base(), stream.WS(ws), session)
+}
+
 func (s *Server) handleEnvExec(w http.ResponseWriter, r *http.Request) {
 	var req ExecRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
@@ -137,6 +220,7 @@ func (s *Server) handleEnvExec(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// statusOf maps an error to an HTTP status.
 func statusOf(err error) int {
 	switch {
 	case errors.Is(err, ErrNotFound):
@@ -182,6 +266,9 @@ func (s *Server) Serve(ctx context.Context, path string) error {
 		ln.Close()
 		return err
 	}
+	s.mu.Lock()
+	s.ctx = ctx
+	s.mu.Unlock()
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()

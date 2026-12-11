@@ -129,3 +129,27 @@ func TestExecCleanupLeavesOtherCommandsAlone(t *testing.T) {
 		t.Errorf("the other command was disturbed: %q, exit %d, signal %q", res.Stdout, res.ExitCode, res.Signal)
 	}
 }
+
+// What a session started ends with it, however it ends, including what moved
+// to a session of its own.
+func TestSessionEndTakesItsProcessesAlong(t *testing.T) {
+	c := NewClient(serve(t))
+	for name, last := range map[string]string{"program exits": "exit 0", "removed": "sleep 300"} {
+		t.Run(name, func(t *testing.T) {
+			pidFile := filepath.Join(t.TempDir(), "pid")
+			s, err := c.StartSession(bg, SessionRequest{Kind: "command", Env: map[string]string{"PIDFILE": pidFile},
+				Argv: []string{"sh", "-c", `setsid sleep 300 & echo $! > "$PIDFILE"; sleep 0.2; ` + last}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(400 * time.Millisecond)
+			if last != "exit 0" {
+				if _, err := c.RemoveSession(bg, s.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitState(t, c, s.ID, SessionEnded)
+			waitGone(t, "the detached process", readPID(t, pidFile))
+		})
+	}
+}

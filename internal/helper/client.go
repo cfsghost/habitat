@@ -8,7 +8,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
+
+	"github.com/coder/websocket"
+
+	"github.com/cfsghost/habitat/internal/stream"
 )
 
 // maxReply bounds what is read from the helper: two output streams of
@@ -49,6 +54,66 @@ func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) 
 	}
 	err = c.do(ctx, http.MethodPost, fmt.Sprintf("/v%d/exec", v), req, &res)
 	return res, err
+}
+
+// StartSession starts a session in the Environment.
+func (c *Client) StartSession(ctx context.Context, req SessionRequest) (Session, error) {
+	var res Session
+	v, err := c.negotiate(ctx)
+	if err != nil {
+		return res, err
+	}
+	err = c.do(ctx, http.MethodPost, fmt.Sprintf("/v%d/sessions", v), req, &res)
+	return res, err
+}
+
+// Sessions lists the Environment's sessions, oldest first.
+func (c *Client) Sessions(ctx context.Context) ([]Session, error) {
+	var res []Session
+	v, err := c.negotiate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = c.do(ctx, http.MethodGet, fmt.Sprintf("/v%d/sessions", v), nil, &res)
+	return res, err
+}
+
+// RemoveSession ends a running session, or forgets an ended one.
+func (c *Client) RemoveSession(ctx context.Context, ref string) (Session, error) {
+	var res Session
+	v, err := c.negotiate(ctx)
+	if err != nil {
+		return res, err
+	}
+	err = c.do(ctx, http.MethodDelete, fmt.Sprintf("/v%d/sessions/%s", v, url.PathEscape(ref)), nil, &res)
+	return res, err
+}
+
+// Attach connects to a session's terminal. ctx bounds only the connecting.
+func (c *Client) Attach(ctx context.Context, ref string) (stream.Conn, error) {
+	v, err := c.negotiate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ws, resp, err := websocket.Dial(ctx, fmt.Sprintf("ws://helper/v%d/sessions/%s/attach", v, url.PathEscape(ref)),
+		&websocket.DialOptions{HTTPClient: c.http})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+			var e Error
+			if resp.Body != nil {
+				json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&e)
+			}
+			if e.Message == "" {
+				e.Message = resp.Status
+			}
+			return nil, fmt.Errorf("%w: %s", ErrRefused, e.Message)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	return stream.WS(ws), nil
 }
 
 // negotiate returns the highest protocol version both sides know.
@@ -132,4 +197,24 @@ func (Sockets) Info(ctx context.Context, socket string) (Info, error) {
 // Exec runs a command through the helper on socket.
 func (Sockets) Exec(ctx context.Context, socket string, req ExecRequest) (ExecResult, error) {
 	return NewClient(socket).Exec(ctx, req)
+}
+
+// StartSession starts a session through the helper on socket.
+func (Sockets) StartSession(ctx context.Context, socket string, req SessionRequest) (Session, error) {
+	return NewClient(socket).StartSession(ctx, req)
+}
+
+// Sessions lists the sessions of the helper on socket.
+func (Sockets) Sessions(ctx context.Context, socket string) ([]Session, error) {
+	return NewClient(socket).Sessions(ctx)
+}
+
+// RemoveSession ends or forgets a session of the helper on socket.
+func (Sockets) RemoveSession(ctx context.Context, socket, ref string) (Session, error) {
+	return NewClient(socket).RemoveSession(ctx, ref)
+}
+
+// Attach connects to a session of the helper on socket.
+func (Sockets) Attach(ctx context.Context, socket, ref string) (stream.Conn, error) {
+	return NewClient(socket).Attach(ctx, ref)
 }

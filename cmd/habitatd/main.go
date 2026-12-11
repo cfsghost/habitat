@@ -108,12 +108,16 @@ func serve() error {
 
 func ctl(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("missing command. Available: env, version")
+		return fmt.Errorf("missing command. Available: env, session, version")
 	}
 	c := api.NewClient(env("HABITAT_SOCKET", api.DefaultSocket))
 	if args[0] == "env" && len(args) > 1 && args[1] == "exec" {
 		// The command's own timeout decides how long this takes.
 		return envExec(c, args[2:])
+	}
+	if args[0] == "session" {
+		// An attached terminal stays for as long as the user does.
+		return ctlSession(c, args[1:])
 	}
 	if args[0] == "env" {
 		// Lifecycle operations wait for containers to stop and start.
