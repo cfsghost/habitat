@@ -1,0 +1,623 @@
+# Habitat — Coding Agent Runtime Manager
+
+> Isolated Environments. Unified Identity. Portable Workspaces.
+
+Status: architecture design draft (revision 4, 2026-12-10). Items listed under "To verify" have not been tested yet. This document does not cover the Habitat CLI or command design.
+
+## 1. Background and Purpose
+
+Habitat is a container-based runtime and environment management platform for coding agents. It lets a user run multiple isolated coding agent environments on a single VM or host, and manage AI account authentication in one place.
+
+Installing Claude Code directly on a single host tends to mix up project settings, environment variables, and credentials for services such as GitHub, GCP, AWS, and Cloudflare. It also adds the cost of repeated logins, environment backups, and migrations.
+
+Habitat does not do model inference, code generation, or task planning. It provides the execution infrastructure that a coding agent needs.
+
+## 2. Goals and Scope
+
+### Goals
+
+- **Environment isolation**: each Environment has its own container, workspace, HOME, environment variables, Git configuration, SSH keys, cloud credentials, project-level agent settings, and session history. The Claude login and user-level Claude Code settings are deliberately shared by all Environments (see 6.2).
+- **Centralized AI authentication**: the user logs in to Claude once in Habitat, and every Environment can use it without another interactive login. The implementation must follow Anthropic's official mechanisms and terms.
+- **Authentication lifecycle management**: know when the login expires or has become invalid, and report it when asked.
+- **Environment portability**: backup, restore, clone, export, import, and cross-host migration, without moving the original user's private credentials.
+- **Security and access control**: limit what an agent can reach on the host, in other Environments, and in sensitive data.
+
+### Initial Scope
+
+- **Claude Code only.** Other agents such as Codex, Gemini CLI, and OpenCode are out of scope for the initial implementation.
+- The architecture keeps only three low-cost extension points (see 3.3). It does not build multi-agent or multi-provider abstractions ahead of time.
+- Single host, single user.
+- Runs on both Linux and macOS, including local development use. The only prerequisite is Docker.
+
+## 3. Core Design Principles
+
+### 3.1 Environment First
+
+The Environment is the core unit of management, not the agent process. An Environment exists independently of any agent process: an agent exiting does not end the Environment, and rebuilding the container does not delete the workspace or sessions.
+
+### 3.2 Separation of Identity and Environment
+
+| Layer | Purpose | Sharing scope |
+|---|---|---|
+| AI Provider Identity | Claude account | Habitat-wide, shared by all Environments |
+| Environment Identity | Service accounts such as GitHub, GCP, AWS, Cloudflare | Per Environment, isolated by default |
+| Agent State | Login, user-level settings, conversation history | One shared Claude Code configuration directory (see 6.2). Conversation history is kept in a separate folder per Environment |
+
+An AI Provider Identity is not bound to a workspace or a container.
+
+### 3.3 Claude Code First, with Extension Points
+
+Core logic does not reference Claude Code internals directly. All Claude Code specific logic lives in a single package. No Agent Adapter interface is defined at first; it will be extracted from two real implementations when a second agent is added.
+
+Only three extension points are fixed now, because they are written into persistent data and are expensive to change later:
+
+1. `agents` in the manifest is a typed list (`- type: claude-code`).
+2. Agent state is stored in one directory per agent (`agent-state/claude-code/`). The export package uses the same naming.
+3. The Credential Store is namespaced by provider (`ai/anthropic/...`).
+
+### 3.4 Persistent Environment, Replaceable Runtime
+
+A container is a replaceable execution unit. The workspace, HOME, agent state, and volumes are persisted independently, so rebuilding the container must not lose data. Changes made on non-persistent paths inside the container (for example `apt install`) are lost on rebuild. See 7.3 for how tools are preserved.
+
+### 3.5 Secure by Default
+
+Access to host resources and extra privileges require explicit authorization. Environments do not share files or service credentials. The one deliberate exception is the shared Claude Code configuration directory (see 6.2).
+
+## 4. System Architecture
+
+Habitat itself runs as a container and manages the Environment containers through Docker. Habitat always runs inside a Linux container, so it is the same program with the same behavior on Linux and macOS.
+
+The Habitat container and the Environment containers are siblings managed by the same Docker. They are not nested:
+
+```text
+Docker (on a Linux host, or inside the Docker VM on macOS)
+├── Habitat container        holds control of Docker
+├── Environment A container
+├── Environment B container
+└── ...
+```
+
+- **How control works**: Docker exposes a control socket file (`/var/run/docker.sock`). The `docker` command itself sends its requests through it. This file is mounted into the Habitat container at startup, which lets Habitat ask the same Docker to create, start, and stop other containers. Environment containers never receive this socket.
+- **Independence**: when the Habitat container stops or is upgraded, Environment containers and the sessions inside them keep running.
+- **No Docker-in-Docker**: Habitat does not run a second Docker inside a container and does not need privileged mode.
+- **Host CLI**: a small `habitat` command on the host is the user's entry point. It starts and upgrades the Habitat container with the correct mounts, forwards commands to Habitat through Docker, attaches the user's terminal to sessions, and sends or receives files for import and export. It holds no logic of its own, so the platform-specific part stays minimal. Its command design is outside this document.
+
+Habitat is a single Go binary. The components below are modules inside that binary, not separate processes.
+
+```mermaid
+flowchart TB
+    subgraph Host[Docker Host]
+        subgraph Core[Habitat Container]
+            EM[Environment Manager]
+            RM[Runtime Manager]
+            IM[Identity Manager]
+            SM[Snapshot Manager]
+            CC[Claude Code Integration]
+        end
+        CS[(Credential Store)]
+        MS[(Metadata Store)]
+        ES[(Environment Storage)]
+        CR[Docker]
+        IM --> CS
+        EM --> MS
+        EM --> RM
+        EM --> SM
+        RM --> CR
+        RM --> CC
+        SM --> ES
+        CR --> A
+        CR --> B
+        subgraph A[Environment A]
+            A1[Claude Code]
+            A2[Workspace A]
+            A3[Environment Credentials A]
+        end
+        subgraph B[Environment B]
+            B1[Claude Code]
+            B2[Workspace B]
+            B3[Environment Credentials B]
+        end
+        SL[(Shared Claude Code login and settings)]
+        SL -. mounted .-> A
+        SL -. mounted .-> B
+    end
+    A1 --> Anthropic[Anthropic]
+    B1 --> Anthropic
+```
+
+## 5. Core Components
+
+### 5.1 Environment Manager
+
+Creates, deletes, configures, rebuilds, and restores Environments, and coordinates the Runtime, Identity, and Snapshot managers. Configuration is declarative: `manifest.yaml` describes the Environment, and the Environment Manager makes the actual state converge to it (see section 9).
+
+### 5.2 Runtime Manager
+
+Handles container creation and lifecycle, volume mounting, networking and port publishing, resource limits, image management, and health checks. It also applies the Environment's resource and security policy. There is no separate Policy Manager at first.
+
+Docker is used initially. Core logic does not depend directly on Docker-specific data structures, so that Podman, containerd, or a microVM runtime can replace it later.
+
+The Runtime Manager also starts, lists, and reattaches agent sessions (see 9.1). This is required in Phase 1a.
+
+### 5.3 Identity Manager
+
+Manages AI Provider Identities centrally: starting the login flow and reporting login validity and expiry when asked. With the shared login it does not store the credential itself (see 6.2).
+
+Only Anthropic is handled at first. See section 6.
+
+### 5.4 Credential Store
+
+- Encryption at rest
+- Access control
+- Atomic updates
+- Namespaces: `ai/<provider>/...` holds AI provider credentials and `env/<environment-id>/...` holds Environment-specific credentials. The two use different access policies.
+
+Sensitive data is never written to container images, manifests, logs, snapshots, or export packages by default.
+
+**Where the encryption key lives**: initially the key is stored in the same data volume as the encrypted data. It is generated automatically the first time Habitat starts and read automatically on later starts. The user does not have to enter anything.
+
+- **Limited protection**: anyone who obtains the whole data volume also obtains the key and can decrypt the credentials. The initial encryption mainly keeps credentials from appearing in plain text in files. The real protection is that only the Habitat container can access this volume.
+- **Backups**: a full backup of the data volume contains decryptable credentials and must be handled as a secret.
+
+How the key is obtained is a replaceable interface (Key Provider). Only "stored in the data volume" is implemented at first. Other methods can be added later without changing the rest of the Credential Store, for example a key in a separate volume, a key file supplied by the host, or a passphrase entered at startup. Each credential file records the Key Provider and key version used, so that it can be migrated later.
+
+### 5.5 Claude Code Integration
+
+Holds all Claude Code specific knowledge:
+
+- Obtaining, versioning, and mounting the executable
+- Where settings and sessions are stored (`CLAUDE_CONFIG_DIR` points to the shared configuration directory, and each Environment's workspace path is different so that Claude Code treats each as a separate project)
+- How the shared login is mounted, checked, and renewed by the user
+- Health check
+
+Claude Code is managed centrally by Habitat. It is not installed or maintained separately inside each Environment:
+
+- Habitat stores the Claude Code Linux executable per version (`agents/claude-code/<version>/`).
+- It is mounted read-only into every Environment, and all of Claude Code's update paths are turned off with `DISABLE_UPDATES`.
+- Downloads are verified against the checksums in Anthropic's signed release manifest.
+- A running session reads parts of its executable from disk, so a version directory is removed only when no session uses it.
+- To upgrade, Habitat downloads the new version into a new version directory. Each Environment uses the new version the next time an agent is started. Running agents are not affected.
+- A manifest may pin a version. If it does not, the Environment follows Habitat's default version.
+
+Limitation: the executable must match the container's CPU architecture and libc. Images based on glibc and on musl (for example Alpine) need different executables.
+
+### 5.6 Snapshot Manager
+
+Handles backup, restore, clone, export, and import. A snapshot can include the manifest, workspace, agent state, persistent volumes, image reference, and toolchain information.
+
+AI provider credentials, cloud credentials, SSH private keys, and other sensitive data are excluded by default.
+
+Snapshots are stored in the same data volume as the Environments. They protect against mistakes inside an Environment, not against loss of the volume. A real backup requires exporting to somewhere outside the volume (see section 10).
+
+Habitat reads and changes directories that an untrusted agent can write to: each Environment's own directories and the shared Claude Code configuration directory. In every such operation (snapshot, export, moving or deleting conversation history, deleting an Environment) symbolic links are treated as links and never followed, and paths are checked to stay inside the expected directory. Otherwise an agent could make Habitat pack, move, or delete files outside its own Environment, for example the Credential Store. The same applies to mounts: Docker follows symbolic links that stay inside the volume when it resolves a volume subpath (tested in Phase 0), so Habitat only mounts directories that it created itself and that no agent can replace, and never mounts a subpath below an agent-writable directory.
+
+## 6. Authentication Design
+
+### 6.1 Model
+
+Every Environment must be able to use Remote Control (continuing a session from claude.ai or the mobile app). According to the official documentation, Remote Control requires a claude.ai login made through Claude Code's own `/login`, and a token from `claude setup-token` cannot establish Remote Control sessions. The authentication model follows from this requirement:
+
+- **One shared login**: the user logs in once with Claude Code's own login flow. Claude Code stores the login in its configuration directory, and that one directory is mounted into every Environment. All Environments use the same live login.
+- **Habitat does not handle the login**: Habitat does not read, copy, store, or forward the credential. It only decides where Claude Code's configuration directory lives and which containers mount it.
+- **Same as one machine with many windows**: from Claude Code's point of view this is one configuration directory used by several Claude Code processes at the same time, which is how it is normally used on a single machine.
+
+**Constraint: account compliance takes priority over isolation strength.** Habitat's authentication approach must not put the user's Claude account at risk of being judged abnormal or in violation. Therefore:
+
+- Only authentication mechanisms documented by Anthropic are used.
+- Sign-in is completed through Anthropic's own flow in an unmodified Claude Code. Habitat never calls the API with the user's credential itself.
+- Nothing is placed between Claude Code and Anthropic that decrypts the connection, touches the credential, or rewrites request content. Network filtering that only allows or denies a connection based on its destination domain is not covered by this rule.
+- Credential files that Claude Code manages are not copied. There is exactly one, in the shared configuration directory.
+- Use is limited to the account owner.
+
+### 6.2 Shared Login
+
+**Shared configuration directory**: one directory in the data volume (`agent-state/claude-code/`) is mounted read-write into every Environment, and `CLAUDE_CONFIG_DIR` points to it. It holds the login, user-level settings, memory, MCP servers, skills, plugins, and conversation history. One exception: the `sessions/` folder inside it holds files named by process ID, and process IDs repeat across containers, so each Environment gets its own directory mounted over `sessions/` (see section 15).
+
+- **Each Environment is a separate project to Claude Code**: Claude Code keeps per-project data by working directory path: conversation history, whether the project is trusted, MCP servers added with the default scope, and commands the user has allowed. If every workspace were at the same path, all Environments would share this data. Each Environment's workspace is therefore mounted at its own path, `/workspace/<environment-name>`, which is the same situation as several projects on one machine. The name also identifies the Environment in the Remote Control session list.
+- **Renaming**: when an Environment is renamed, its workspace path changes the next time the container is rebuilt, and Habitat moves the Environment's conversation history to match. Other per-project data (trust, allowed commands, default-scope MCP servers) is set up again by Habitat or the user. The same applies when an Environment is cloned, or imported under a different name.
+- **User-level settings are the same everywhere**: a change to settings, MCP servers, or skills applies to all Environments. Settings that should differ are placed in the project-level `.claude/` directory inside that Environment's workspace.
+- **Remote Control**: turned on for every session with the user setting `remoteControlAtStartup`. Each workspace is pre-trusted. The helper keeps the process running, which Remote Control requires.
+
+**Logging in**: the user starts the login from Habitat, which runs the unmodified Claude Code's login flow against the shared directory. Because the directory is shared, running `/login` in any session in any Environment has the same effect.
+
+**Claude Code never runs inside the Habitat container.** The shared directory can be written by agents, and Claude Code executes things named in its settings (hooks, helper scripts). If Habitat ran Claude Code in its own container, which holds the Docker socket, an agent could plant a setting and gain control of the host. The login flow, `claude auth status`, and the on-demand check therefore run in a short-lived utility container that mounts only the shared directory and the Claude Code executable. Habitat itself treats every file in the shared directory as untrusted data.
+
+**Expiry**: a claude.ai login expires after roughly a month (reported by the project owner from experience) and must then be repeated by the user. Consequences:
+
+- One re-login restores all Environments.
+- When the login expires, sessions in all Environments stop being able to work until the user logs in again. Agents left running unattended are interrupted.
+- Habitat reads the expiry date with `claude auth status` (`loginExpiresAt`) and reports it through its API and status output. Habitat is passive: it does not send notifications. An external tool or UI that wants to warn the user asks Habitat for the expiry date periodically.
+
+**Validity monitoring**: Habitat does not call Anthropic's API itself. It uses:
+
+- The expiry date reported by `claude auth status`. This is the locally recorded date. Tested on 2026-12-10 with Claude Code 2.1.339: the command only reports what is stored locally and does not contact Anthropic, so it cannot detect a login that was revoked early.
+- Authentication errors reported by Claude Code in running sessions.
+- An on-demand check that runs the unmodified Claude Code once in print mode (`claude -p` with JSON output) and reads the result. An invalid credential is reported as `api_error_status: 401` with `api_error_type: authentication_error`, at no usage cost. A valid one completes a real, minimal request, so this check runs only when the user asks or after a session reports an authentication error, not on a timer.
+
+Known weaknesses:
+
+- **Every Environment holds the full account login**: an agent in any Environment, and any program it runs, can read the login, including what is needed to renew it. It can also overwrite or delete it, which logs out every Environment.
+- **Shared settings cross the Environment boundary**: an agent in one Environment can change user-level settings that take effect in all others, including hooks that run commands. One compromised Environment can therefore cause commands to run in other Environments. See section 11.
+- **Conversation history is readable across Environments.**
+- **No per-Environment revocation**: logging out affects all Environments.
+
+These weaknesses are accepted in exchange for Remote Control in every Environment with a single login.
+
+### 6.3 Alternative: Long-Lived Token
+
+For use where Remote Control is not needed and interruptions from login expiry are not acceptable (for example long unattended runs), Habitat can instead use the token from `claude setup-token`:
+
+- The token is valid for one year. `claude setup-token` opens Anthropic's browser authorization flow and prints the token without saving it. The token is then stored in Habitat's Credential Store.
+- It is passed in the `CLAUDE_CODE_OAUTH_TOKEN` environment variable only when a Claude Code process is started. It is not set on the container, because environment variables set on a container are written in plain text into Docker's own configuration files.
+- It cannot establish Remote Control sessions or fetch claude.ai connectors.
+- In this mode Habitat stores a credential itself. See the note on Anthropic's terms in section 15.
+
+This mode is not the default and is implemented after the shared login.
+
+API key accounts (Console) are a later option: environment variable, `apiKeyHelper`, or injection by a gateway on the Habitat side. Proxy-side injection is never used for subscription accounts.
+
+### 6.4 Environment Credentials
+
+Service credentials such as GitHub and GCP can enter an Environment in two ways:
+
+- Stored in the Credential Store, referenced from the manifest, and passed to each session when it starts, as environment variables of that process. They are not set on the container, because environment variables set on a container are written in plain text into Docker's own configuration files.
+- The user logs in interactively inside the container (for example `gh auth login`), and the credential lands directly in that Environment's `home/`.
+
+Both are supported. Logging in directly inside the container is the most natural way to work, and since each Environment has its own HOME, logins do not affect each other.
+
+Credentials from the second path are not managed by the Credential Store. They are stored in `home/` in each tool's own format. Therefore:
+
+- `home/` is not included in export packages by default (see section 10).
+- When the user chooses to export `home/`, Habitat excludes a list of known credential paths (for example `~/.ssh`, `~/.config/gh`, `~/.config/gcloud`, `~/.aws`) and warns that the list cannot cover every tool.
+
+## 7. Environment Data Model
+
+### 7.1 Spec (stored in `manifest.yaml`, the desired content)
+
+| Field | Description |
+|---|---|
+| Name | Name. Unique on a host. Limited to lowercase letters, digits, and hyphens, because it is used in the workspace path (see 6.2) |
+| Description | Description |
+| Image | The Habitat base image, or an image built on it (see 7.4) |
+| Agents | List of agents. Each entry has a `type`, an optional version, and launch settings and whether sessions can be started remotely (see 9.1). Only `claude-code` at first |
+| Secrets | References to Environment-specific credentials |
+| Resources | CPU and memory limits |
+| Ports | Container ports to make reachable from the host (see 8.2) |
+| Network | Reserved for future network policy |
+| Volumes | Additional persistent storage |
+| EnvironmentVariables | Environment variables (no sensitive values) |
+| Toolchain | System packages and tools installed into the Environment's image (see 7.4) |
+| Metadata | Custom labels |
+
+Sensitive data is always expressed as a credential reference. The manifest describes only the content of the Environment and holds nothing specific to one host, so it can be carried to another host unchanged.
+
+There is no hard limit on storage usage. Habitat manages isolated agent environments. It is not a strict resource control system.
+
+### 7.2 Status (stored in SQLite, local and observed state)
+
+| Field | Description |
+|---|---|
+| ID | Unique identifier, assigned by the local Habitat on create or import |
+| DesiredState | `running` or `stopped` |
+| Shares | Host folders shared into this Environment (see 8.1) |
+| PortBindings | The host port assigned to each declared container port (see 8.2) |
+| Phase | Current phase (see section 9) |
+| ContainerID | The container currently backing the Environment |
+| LastError | Reason for the most recent failure |
+| CreatedAt / UpdatedAt | Timestamps |
+
+The manifest is the single source for the Environment's content. The user edits it and Habitat never rewrites it. SQLite holds host-specific information and runtime state, and does not keep a copy of the manifest.
+
+### 7.3 Preserving the Toolchain
+
+Each Environment has a dedicated tools volume (`tools/`), mounted at a fixed path inside the container (for example `/opt/tools`) and added to `PATH`. Tools installed there by the user or the agent survive a container rebuild.
+
+- **Works for**: tools and package managers that allow choosing an install location, such as mise, nix, global npm packages, pip, the Go and Rust toolchains, and single executables.
+- **Does not work for**: system package managers such as `apt`. They write to scattered system paths like `/usr` and `/var/lib/dpkg`, which a single volume cannot capture. System packages must be declared in the manifest's Toolchain and are installed into the Environment's image (see 7.4).
+
+Changes outside the persistent paths (workspace, HOME, tools volume, agent state, additional volumes) are not kept when the container is rebuilt.
+
+### 7.4 Images
+
+Environment containers are created from images built in layers:
+
+1. **Habitat base image**: provided by Habitat. It guarantees what Habitat depends on: a glibc-based system, the standard non-root user and its HOME, CA certificates, and common basics such as git and a shell.
+2. **Environment image**: Habitat builds it automatically from the base image plus the system packages and tools declared in the manifest's Toolchain. It is rebuilt only when the relevant part of the manifest changes, so an ordinary start reuses the existing image and stays fast.
+
+- **Toolchain format**: the manifest's Toolchain is a list of system packages plus an optional setup script that runs during the image build. Anything more complex belongs in a custom image.
+- **Tools needed by shared settings**: user-level MCP servers and skills apply to every Environment (see 6.2), so the programs they depend on (for example Node.js) must exist in every Environment. The base image includes the common ones. Others are added to the Toolchain of each Environment.
+- An Environment image is a normal image in the local Docker. It can be reused by other Environments with the same definition and referenced from a Template (see 7.5).
+- A custom image may be used as long as it is built on the Habitat base image.
+- **Base image updates**: a new Habitat version may ship a newer base image. Existing Environment images are not rebuilt automatically. An Environment moves to the new base image when the user rebuilds its image.
+- **Cleanup**: Environment images that no Environment or Template refers to any more are removed by Habitat, so old builds do not fill the disk.
+- When the container starts, the helper makes sure the container user matches the configured UID and then runs everything as that non-root user.
+- `sudo` is not available inside an Environment by default. Packages installed that way would disappear on rebuild. Needed packages are declared in the manifest.
+
+### 7.5 Templates
+
+A Template is a starting point for new Environments. It consists of:
+
+- A manifest (image, toolchain, agents, ports, and so on).
+- Optional initial content for the workspace, such as a project-level `.claude/` directory with settings that should apply only to that Environment.
+
+User-level Claude Code settings, memory, MCP servers, and skills are not part of a Template. They live in the shared configuration directory and apply to every Environment automatically (see 6.2).
+
+Creating an Environment from a Template copies both. After that the Environment is independent, and later changes to the Template do not affect it. Without Templates every new Environment would start empty and need to be set up by hand, so Templates are part of Phase 1b.
+
+### 7.6 Databases and Other Services
+
+Environments cannot use Docker (see section 11), so an agent cannot start containers for a database or run container-based tests on its own. Supported alternatives:
+
+- **Run the service inside the Environment**: declare the service (for example PostgreSQL or Redis) in the Toolchain so it is installed into the Environment image, and start it as an ordinary process. Available from Phase 1b with no extra mechanism.
+- **Declared services (later phase)**: the manifest lists service containers that the Environment needs. Habitat starts them next to the Environment and makes them reachable by name. Because Habitat creates them from the manifest, the agent gains no control of Docker.
+
+Tools that create containers on demand at run time (for example Testcontainers) are not supported initially. Giving an Environment its own isolated Docker is a possible future option and needs a stronger runtime than plain containers.
+
+## 8. Storage Architecture
+
+All data lives in a single Docker volume (the Habitat data volume). The Habitat container mounts the whole volume, so it can read and write all data directly for backup and export. Each Environment container mounts only its own subdirectories using volume subpaths, plus the shared Claude Code configuration directory. It cannot see other Environments' workspaces, HOME, or tools.
+
+Data is kept in a Docker volume instead of an ordinary host folder for two reasons. The paths Habitat sees inside its container differ from the host paths Docker understands, so host folders cannot be addressed reliably. And a volume has the same performance and file behavior on macOS as on Linux. The cost is that these files do not appear in a host folder. Content that needs direct access from the host is handled by the sharing mechanism in 8.1.
+
+Volume subpath mounts require Docker Engine 26 or later.
+
+```text
+habitat/                       # root of the Habitat data volume
+├── metadata/                  # SQLite
+├── credentials/
+│   ├── ai/anthropic/
+│   └── env/<environment-id>/
+├── agents/
+│   └── claude-code/
+│       └── <version>/         # mounted read-only into each Environment
+├── agent-state/
+│   └── claude-code/           # shared Claude Code configuration directory, mounted
+│                              # read-write into every Environment (CLAUDE_CONFIG_DIR)
+├── helper/
+│   └── <version>/             # in-Environment helper program, mounted read-only
+├── environments/
+│   └── <environment-id>/
+│       ├── manifest.yaml
+│       ├── workspace/         # mounted at /workspace/<environment-name>
+│       ├── home/              # mounted as the container user's HOME
+│       ├── tools/             # tools volume, mounted at a fixed path and added to PATH
+│       ├── run/               # socket between Habitat and the helper
+│       └── volumes/
+├── templates/
+├── snapshots/
+└── logs/
+```
+
+- The workspace is mounted at `/workspace/<environment-name>`. Claude Code indexes sessions by the absolute path of the workspace, so the path stays the same across rebuilds and restores as long as the name does not change (see 6.2 for renaming).
+- The shared configuration directory is mounted separately from HOME. A snapshot or export of an Environment takes only that Environment's conversation history folder from it. The login file and the user-level settings are never included.
+- All Environment containers use the same non-root UID, so file ownership inside the volume is consistent.
+- **Data format version**: the volume records the version of its layout and of the SQLite schema. A newer Habitat upgrades older data automatically when it starts, after saving a copy of the metadata. Habitat refuses to start on data written by a newer version than itself.
+
+### 8.1 Sharing Host Folders
+
+The user can share a folder on the host into an Environment, so that the agent inside can read or modify local files.
+
+- **Settings**: host path, mount path inside the container, and read-only or read-write. Read-only by default.
+- **The workspace can be a share**: an Environment can use a host folder as its workspace in place of `workspace/` in the volume. This suits projects that the user wants to open directly with an editor on the host.
+- **Explicit authorization**: a share is the user's explicit decision to open host files to that Environment. Without one, no host folder is visible. Sharing an entire home directory or directories that hold credentials (for example `~/.ssh`) is discouraged.
+- **Local setting**: a host path only has meaning on this host. Shares are stored in SQLite, not written to the manifest, and not included in export packages. The content of shared folders is not included in snapshots.
+- **Changes rebuild the container**: Docker cannot add or remove mounts on a running container. Changing shares rebuilds the container, which ends the sessions inside it.
+- **Paths are not validated by Habitat**: Habitat cannot see the host filesystem from inside its container and only passes the path to Docker. Mounts are created in the mode that requires the path to exist, so a wrong path fails at startup instead of silently creating an empty folder.
+
+Platform differences:
+
+- **macOS**: shared folders are slower than volumes. File ownership is mapped automatically by Docker.
+- **Linux**: the UID of the user inside the container must match the host user who owns the folder, or permission problems occur. This UID is configured when Habitat is installed.
+
+### 8.2 Ports and Network
+
+- **Ports**: the manifest lists the container ports that should be reachable from the host, for example a development server. Habitat assigns a host port for each and binds it to `127.0.0.1` only, so it is reachable from the host's browser but not from other machines. The assigned host port is local information and is stored in SQLite, which lets two Environments declare the same container port without conflict.
+- **Changes rebuild the container**: like shares, port mappings can only be set when a container is created.
+- **Shared network**: all Environments are attached to one Docker network and are not isolated from each other at the network level. An Environment can connect to services running in another Environment. Per-Environment networks are not used because this level of isolation is not a goal.
+
+## 9. Environment Lifecycle
+
+The model is desired state plus convergence. The user sets the desired state (`running` or `stopped`) through Habitat, and Habitat makes the actual state catch up.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> Provisioning
+    Provisioning --> Running
+    Provisioning --> Failed
+    Running --> Stopped
+    Stopped --> Provisioning
+    Running --> Failed
+    Failed --> Provisioning
+    Running --> Deleting
+    Stopped --> Deleting
+    Failed --> Deleting
+    Deleting --> [*]
+```
+
+- `Provisioning` always creates a new container from the manifest, so starting and rebuilding follow the same path.
+- Rebuild, snapshot, and export are operations on an Environment, not states. Whether the container must be paused during a snapshot or export depends on the consistency required.
+- Deleting an Environment keeps its persistent data for a period by default, or requires explicit confirmation. When the data is removed, the Environment's conversation history and per-project entries in the shared configuration directory are removed with it.
+- **Host restart**: the Habitat container is set to restart automatically with Docker. When it starts, it brings every Environment whose desired state is `running` back up. Sessions do not survive a restart of the host or of their container, because their processes end. Their conversations can be resumed in a new session.
+
+### 9.1 Agent Sessions
+
+The container and the agent process are two layers. When the container starts, it runs only one long-lived main process. Claude Code is not started automatically, except for the optional Remote Control server described below.
+
+- **Session**: when the user asks to start working in an Environment, Habitat starts a Claude Code process in that container. This running process together with its terminal is called a session.
+- **Multiple sessions**: one Environment can have several sessions at the same time. Each is an independent Claude Code process, and they share the Environment's workspace, HOME, tools, and settings.
+- **Background execution**: sessions keep running after the user disconnects or closes the terminal. After reconnecting, the user can list sessions and reattach to any of them and see the same screen.
+- **Plain shell**: a shell session can also be opened for working in the Environment by hand.
+- **Launch settings**: the manifest's agent entry sets how Claude Code is started in that Environment: permission mode, default model, and extra arguments. Remote Control is on for every session (see 6.2). By default Claude Code asks before acting. An Environment can be set to run without asking, which is a common reason to isolate an agent in the first place.
+- **Starting sessions remotely**: an Environment can keep Claude Code's Remote Control server mode running, which lets the user start a new session in that Environment from claude.ai or the mobile app without first starting one from the host. It is switched on per Environment in the manifest's agent entry and is off by default. When on, the helper starts the server when the container starts and restarts it if it exits. Each such Environment appears as its own entry in the remote list, and a session started from it runs in that Environment's container. Environments that are stopped or have it switched off do not appear. Sessions started this way are created by Claude Code's server, not by Habitat. They are reached through claude.ai and the mobile app. They do not receive the Environment's launch settings (permission mode, model, arguments) and use the shared user settings instead. Habitat can see them only as processes in the container and as conversation history, and cannot attach a host terminal to them.
+- **Ending**: a session ends when Claude Code exits. The Environment continues to exist. When the Environment stops, all its sessions end. Conversation history is kept in the shared configuration directory and can be resumed after the next start.
+
+### 9.2 The In-Environment Helper
+
+A session's terminal must be held by a long-lived program inside the container in order to survive user disconnects and restarts of the Habitat container. Each Environment container runs a small helper provided by Habitat:
+
+- It is the container's main process and keeps the container on standby.
+- It starts Claude Code or a shell when Habitat asks, and holds each session's terminal so the user can reattach.
+- It talks to Habitat over a socket dedicated to that Environment.
+- Like the Claude Code executable, it is stored centrally by Habitat per version and mounted read-only.
+- The protocol between Habitat and the helper carries a version number. A running container keeps the helper version it was started with, so after Habitat is upgraded it must still be able to talk to the previous helper version and reattach to existing sessions.
+
+The helper has no control of Docker, cannot access the Credential Store, and makes no decisions. Credentials from the Credential Store only pass through it on the way to a process when a session starts, and are not stored.
+
+## 10. Environment Migration
+
+The Environment package format is TAR + Zstandard.
+
+```text
+environment.tar.zst
+├── manifest.yaml
+├── workspace/
+├── agent-state/
+│   └── claude-code/           # this Environment's conversation history only
+├── volumes/
+├── toolchain.yaml
+└── checksums.json
+```
+
+It includes the format version, runtime requirements, integrity verification, and secret references. `home/` is not exported by default and can be added with an option.
+
+**CPU architecture**: a Mac with Apple Silicon and a typical Linux host use different CPU architectures, and compiled programs do not move between them. The package records the architecture it came from. The tools volume (`tools/`) is not exported, and tools are installed again on the target host. If the target's architecture differs, Habitat warns that compiled content inside the workspace, HOME, or volumes (for example installed dependencies) may need to be rebuilt.
+
+Habitat runs in a container and cannot write to host folders. Export and import are therefore streamed through the host CLI: on export Habitat streams the package out and the CLI writes it to a file on the host, and on import the CLI reads the file and streams it in.
+
+On import, Habitat recreates the container, restores persistent data, and uses the target host's shared login. The user provides external service credentials such as GitHub and GCP again. Host folder shares do not travel with the package and must be configured again on the target host.
+
+The exclusion policy only covers known credential paths. Secrets embedded in the workspace, session records, Git configuration, or other files cannot be guaranteed to be removed, and the user must be warned clearly on export.
+
+## 11. Security Design
+
+### 11.1 Threat Model
+
+- **Trusted**: the owner of the host, who is the only user.
+- **Untrusted**: the agent running in an Environment and the code it runs. An agent may act in unintended ways because of prompt injection or a malicious dependency.
+- **Assets to protect**: the host, each Environment's service credentials, and each Environment's workspace and HOME.
+- **Design goal**: when one Environment is compromised, the host and other Environments' workspaces, HOME, tools, and service credentials are protected.
+- **Not protected between Environments**: the Claude login, user-level Claude Code settings, and conversation history are shared by all Environments (see 6.2). An agent in one Environment can read the login and can change settings, including hooks, that take effect in the others. Environments are also not separated at the network level (see 8.2). Habitat therefore keeps Environments apart for organization and to protect the host. It is not a boundary between a trusted Environment and an untrusted one.
+- **Out of scope**: untrusted multiple users, multi-tenancy, and attacks at the level of container escape. Container isolation is not VM-level isolation.
+
+### 11.2 Measures
+
+- Containers run as a non-root user, without privileged mode, and with restricted Linux capabilities.
+- The Docker socket is never mounted into an Environment.
+- An Environment sees no host folders by default. Only folders the user explicitly shares are mounted (see 8.1). Each Environment has its own storage.
+- Network: outbound connections from Environments are not restricted at first. This means there is no network-level protection if a malicious program reads the login inside a container. This is a known and accepted risk. The manifest keeps a Network field so that filtering by destination domain can be added later. Environments share one Docker network and can reach each other. Published ports are bound to `127.0.0.1` only.
+- Snapshots and exports never follow symbolic links (see 5.6).
+- No `sudo` inside Environments by default.
+- Credential access requires authorization, and files use the minimum necessary permissions.
+- Logs do not record sensitive data, and snapshots exclude sensitive authentication data by default.
+
+### 11.3 Habitat Itself
+
+The Habitat container mounts Docker's control socket, which is equivalent to administrator rights on the host. This is required for Habitat to manage other containers, and it means the Habitat container itself must be protected:
+
+- Only the Habitat container receives the Docker socket. No Environment ever does.
+- Habitat's API is served only on a Unix domain socket inside the container. No network interface is exposed at first. The host CLI reaches Habitat through Docker, so only someone who can operate Docker can operate Habitat.
+- Habitat and each Environment's helper communicate over separate sockets, so one Environment cannot impersonate another.
+
+### 11.4 Limitations
+
+With Remote Control on in every Environment, anyone who can sign in to the user's Claude account can drive the agents in all Environments, including those set to run without asking. The security of that account (password, two-factor authentication) is therefore part of Habitat's security.
+
+A login that the agent can obtain directly can also be read by other programs in any Environment. Centralized authentication does not guarantee that credentials cannot leak. Sharing authentication does not increase the account's usage quota, and must not be used to get around the provider's usage limits or account policies.
+
+## 12. Initial Technology Choices
+
+| Component | Technology |
+|---|---|
+| Core | Go |
+| Container runtime | Docker (Docker SDK for Go) |
+| Metadata store | SQLite |
+| Environment manifest | YAML |
+| Deployment | Habitat runs as a container with the Docker socket mounted |
+| Persistent storage | A single Docker volume, mounted into Environments by subpath |
+| Credential storage | Encrypted local store |
+| Habitat API | HTTP (JSON) over a Unix domain socket. Session terminal streams use WebSocket |
+| Snapshot format | TAR + Zstandard |
+| Logging | Structured logging |
+
+## 13. Development Phases
+
+The detailed plan, with milestones and the Phase 0 experiments, is in `implementation-plan.md`.
+
+| Phase | Goal |
+|---|---|
+| 0 — Feasibility | Test the assumptions with throwaway scripts. Done on one setup: the authentication gate passed. Results and remaining items are in section 15 |
+| 1a — First usable version | Host CLI, Habitat container, base image, Environment lifecycle, helper, sessions, central Claude Code executable, shared login, Remote Control |
+| 1b — Customizable Environments | Automatic Environment images, tools volume, host folder sharing, ports, Templates, starting sessions remotely, resource limits |
+| 2 — Credentials and reporting | Credential Store, Environment credentials, login validity and expiry reporting, and the long-lived token alternative (6.3) if needed |
+| 3 — Portability | Snapshot, clone, export and import, and the secret exclusion policy |
+| 4 — Advanced runtime | Declared service containers (7.6), health monitoring, process recovery, execution audit, network policy, resource monitoring, remote access |
+| 5 — Expansion | As needed: a second agent (the Agent Adapter interface is extracted then), multi-host support, remote storage |
+
+## 14. Initial Non-Goals
+
+- Agents other than Claude Code.
+- Building a coding agent, LLM inference, or model training.
+- Multi-agent task collaboration or an autonomous task planning engine.
+- A full IDE.
+- A model API proxy: any intermediary between Claude Code and Anthropic that forwards or rewrites model requests.
+- Reselling personal subscription accounts or sharing them across users.
+- Multi-tenant SaaS.
+- Kubernetes and multi-host scheduling.
+- Using Docker from inside an Environment.
+- Network isolation between Environments.
+
+## 15. Verification and Decisions
+
+### Tested in Phase 0 (2026-12-11)
+
+Tested with Claude Code 2.1.341 on OrbStack (macOS, arm64) with a Max plan login. Details and scripts are in `poc/RESULTS.md`.
+
+- Login completes in a container with no browser, by opening a URL on the host and pasting a code.
+- One configuration directory mounted read-write into three containers works: concurrent sessions for over an hour, no repeated login, no damaged settings files.
+- Remote Control works in containers with the shared login. With `remoteControlAtStartup` in the shared user settings, every session appears in the Claude app.
+- Remote Control server mode runs in a container, and sessions started from the phone run in that container at its workspace path. They are child processes of the server and do not receive Habitat's launch settings.
+- History and trust are separate per workspace path. A new Environment shows only the folder trust prompt, and a trust entry written by Habitat into `.claude.json` while other sessions were running was kept.
+- After a rename, moving the history folder and the trust entry is enough. The conversation can be listed and shown without rewriting the history files.
+- A login made on 2026-12-11 reports `loginExpiresAt` 28 days later.
+- The Claude Code executable runs from a read-only mount at an arbitrary path and writes nothing outside the configuration directory.
+- Volume subpath mounts, a Unix socket shared through the volume, host folder sharing, and holding a terminal across a restart of the controlling container all work.
+- Docker follows symbolic links inside the volume when resolving a subpath (see 5.6).
+- The shared directory contains `sessions/`, with one registration file per server-started session, named by process ID alone. Process IDs repeat across containers. In a forced collision the second container's file replaced the first one's. No failure was seen, but the purpose of these files is not known, so Habitat mounts a separate per-Environment directory over `sessions/` (to be confirmed in Phase 1a).
+
+### Still to Verify
+
+- The same tests on Docker Engine on Linux, Docker Desktop, and Colima, and on amd64. On Linux, shared host folders are expected to need a matching UID.
+- Whether Environments that pin different Claude Code versions can safely share one configuration directory.
+- Whether use extends `loginExpiresAt`, and how running sessions and Remote Control behave when the login expires.
+- What name a Remote Control session shows in the session list, and whether it can be set to the Environment name.
+- Whether a resumed conversation accepts new messages after its folder was moved, and whether sessions can be resumed after a restore on another host and across Claude Code versions.
+- Whether mounting a per-Environment directory over `sessions/` has any side effect.
+- That a long-running session never attempts to update itself.
+
+The official documentation does not state a limit on concurrent sessions or on using one login from several containers, and does not state that it is allowed. It says plan limits "assume ordinary, individual usage".
+
+### Confirmed from Official Documentation (checked 2026-12-10)
+
+These were read from Anthropic's documentation and terms, not tested:
+
+- A `claude setup-token` token is valid for one year, requires a paid subscription plan, and cannot establish Remote Control sessions or fetch claude.ai connectors.
+- Remote Control requires a claude.ai login through `/login`. It is turned on for all sessions with the user setting `remoteControlAtStartup`.
+- `claude auth status` reports authentication status as JSON and exits with 0 when logged in and 1 when not.
+- `CLAUDE_CONFIG_DIR` relocates settings, session history, plugins, the `.claude.json` file, and the `.credentials.json` file.
+- Session transcripts are stored per project, keyed by the working directory path.
+- `DISABLE_UPDATES` blocks all update paths.
+- A workspace can be pre-trusted through `hasTrustDialogAccepted` in `.claude.json`.
+- Anthropic's terms state that subscription OAuth authentication is for ordinary use of Claude Code and other native Anthropic applications, that the Claude Code binary must not be modified, and that developers may not collect, store, or intermediate claude.ai credentials on behalf of their users. A user signing in to the unmodified Claude Code with their own subscription is explicitly allowed. Habitat's default design relies on this: the user signs in to the unmodified Claude Code themselves, and Habitat never holds the credential. The long-lived token alternative (6.3) does make Habitat store a credential, which is closer to the restricted wording and is one reason it is not the default. This is the project's reading of the terms, not legal advice.
+
+### To Decide
+
+Nothing is currently open.
+
+If a Phase 0 result invalidates any assumption, the affected sections must be discussed again.
+
+## 16. Long-Term Vision
+
+Just as Docker decoupled applications from the underlying execution environment, Habitat aims to decouple coding agents from user identity, working environment, external service authentication, and infrastructure.
+
+Agents can then be created, run, replaced, migrated, and managed without repeatedly setting up development environments or reconfiguring every service.
