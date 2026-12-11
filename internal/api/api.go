@@ -137,6 +137,31 @@ type SetAgentDefault struct {
 	Version string `json:"version"`
 }
 
+// Login is what Claude Code says about its login, which every Environment
+// shares. It is asked for each time; Habitat keeps none of it.
+type Login struct {
+	Agent    string `json:"agent"`
+	LoggedIn bool   `json:"loggedIn"`
+	// Method is how the user signed in, such as "claude.ai".
+	Method string `json:"method,omitempty"`
+	// Subscription is the kind of plan, when Claude Code names one.
+	Subscription string `json:"subscription,omitempty"`
+	// ExpiresAt is when the login has to be made again, when Claude Code
+	// names a time. It is the date recorded on this machine: a login that
+	// was ended early elsewhere still shows it.
+	ExpiresAt string `json:"expiresAt,omitempty"`
+}
+
+// LoginRequest describes the terminal of whoever starts a login. It is sent
+// as the query of GET /v1/agents/{type}/login/attach, a WebSocket that
+// carries the frames of package stream between that terminal and Claude
+// Code's own login command.
+type LoginRequest struct {
+	Term string
+	Rows uint16
+	Cols uint16
+}
+
 // Errors that decide the HTTP status of a failed request. Wrap them with %w.
 var (
 	ErrNotFound = errors.New("not found")

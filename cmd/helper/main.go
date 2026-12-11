@@ -3,6 +3,7 @@
 // Environment's own socket (design section 9.2).
 //
 //	helper serve --socket PATH
+//	helper claude-code trust --config DIR --workspace PATH
 //	helper version
 package main
 
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/cfsghost/habitat/internal/claudecode/shared"
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/version"
 )
@@ -45,12 +47,33 @@ func main() {
 			fmt.Fprintln(os.Stderr, "helper:", err)
 			os.Exit(1)
 		}
+	case "claude-code":
+		// Run by Habitat, through the helper that serves, before an agent
+		// session starts.
+		if len(os.Args) < 3 || os.Args[2] != "trust" {
+			usage()
+		}
+		fs := flag.NewFlagSet("claude-code trust", flag.ExitOnError)
+		config := fs.String("config", "", "Claude Code's configuration directory")
+		workspace := fs.String("workspace", "", "the folder to mark as trusted")
+		fs.Parse(os.Args[3:])
+		if *config == "" || *workspace == "" || fs.NArg() != 0 {
+			usage()
+		}
+		if os.Getuid() == 0 {
+			fmt.Fprintln(os.Stderr, "helper: refusing to run as root")
+			os.Exit(1)
+		}
+		if _, err := shared.Trust(*config, *workspace); err != nil {
+			fmt.Fprintln(os.Stderr, "helper:", err)
+			os.Exit(1)
+		}
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: helper serve --socket PATH | helper version")
+	fmt.Fprintln(os.Stderr, "usage: helper serve --socket PATH | helper claude-code trust --config DIR --workspace PATH | helper version")
 	os.Exit(2)
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -56,6 +57,13 @@ type Environments interface {
 	AgentInstall(ctx context.Context, agent string, req InstallAgent) (AgentVersion, error)
 	AgentSetDefault(ctx context.Context, agent, version string) (AgentVersion, error)
 	AgentRemove(ctx context.Context, agent, version string) error
+
+	// The agent's login, shared by every Environment.
+	AgentLoginStatus(ctx context.Context, agent string) (Login, error)
+	AgentLogout(ctx context.Context, agent string) error
+	// AgentLogin starts the agent's own login command on a terminal. ctx
+	// bounds only the starting; closing the connection ends the command.
+	AgentLogin(ctx context.Context, agent string, req LoginRequest) (stream.Conn, error)
 }
 
 // Server serves the Habitat API.
@@ -98,6 +106,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/agents/{agent}/versions", s.handleAgentInstall)
 	mux.HandleFunc("DELETE /v1/agents/{agent}/versions/{version}", s.handleAgentRemove)
 	mux.HandleFunc("PUT /v1/agents/{agent}/default", s.handleAgentDefault)
+	mux.HandleFunc("GET /v1/agents/{agent}/login", s.handleAgentLoginStatus)
+	mux.HandleFunc("DELETE /v1/agents/{agent}/login", s.handleAgentLogout)
+	mux.HandleFunc("GET /v1/agents/{agent}/login/attach", s.handleAgentLogin)
 	return mux
 }
 
@@ -274,6 +285,44 @@ func (s *Server) handleAgentRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAgentLoginStatus(w http.ResponseWriter, r *http.Request) {
+	l, err := s.Environments.AgentLoginStatus(r.Context(), r.PathValue("agent"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, l)
+}
+
+func (s *Server) handleAgentLogout(w http.ResponseWriter, r *http.Request) {
+	if err := s.Environments.AgentLogout(r.Context(), r.PathValue("agent")); err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAgentLogin joins the caller's WebSocket to the terminal of the
+// agent's login command. When either side goes away the command is ended.
+func (s *Server) handleAgentLogin(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	size := func(key string) uint16 {
+		n, _ := strconv.ParseUint(q.Get(key), 10, 16)
+		return uint16(n)
+	}
+	login, err := s.Environments.AgentLogin(r.Context(), r.PathValue("agent"), LoginRequest{Term: q.Get("term"), Rows: size("rows"), Cols: size("cols")})
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		login.Close()
+		return
+	}
+	stream.Pipe(s.base(), stream.WS(ws), login)
 }
 
 // statusOf maps an error to an HTTP status.

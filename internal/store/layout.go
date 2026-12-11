@@ -22,7 +22,9 @@ var dirs = []struct {
 	{"metadata", 0o700},
 	{"credentials", 0o700},
 	{"agents/claude-code", 0o755},
-	{"agent-state/claude-code", 0o755},
+	// Handed to the Environments' user when it is first mounted.
+	{"agent-state/claude-code", 0o700},
+	{"utility", 0o700},
 	{"helper", 0o755},
 	{"environments", 0o755},
 	{"templates", 0o755},

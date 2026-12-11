@@ -49,6 +49,11 @@ func (d *detacher) feed(in []byte) (out []byte, detach bool) {
 	return out, false
 }
 
+// Login, in place of an Environment's name, says that the stream is not a
+// session but Claude Code's login command. Nothing of it stays behind when
+// the user leaves.
+const Login = "-"
+
 // Ending describes how a session's program ended.
 func Ending(st stream.Status) string {
 	if st.Signal != "" {
@@ -179,6 +184,23 @@ func Run(conn stream.Conn, env, session string, ping time.Duration) (int, error)
 	nl := ""
 	if interactive {
 		nl = "\r\n"
+	}
+	if env == Login {
+		switch {
+		case res.detached:
+			fmt.Fprintf(os.Stderr, "%s[the login was cancelled]\n", nl)
+			if res.signal != 0 {
+				return 128 + int(res.signal), nil
+			}
+			return 1, nil
+		case res.err != nil || !res.status.Ended:
+			return 1, fmt.Errorf("the connection was lost and the login was cancelled. Start again with: habitat agent login")
+		}
+		if res.status.ExitCode != 0 || res.status.Signal != "" {
+			fmt.Fprintf(os.Stderr, "%s[Claude Code's login %s]\n", nl, Ending(res.status))
+			return min(max(res.status.ExitCode, 1), 255), nil
+		}
+		return 0, nil
 	}
 	back := fmt.Sprintf("Return with: habitat session attach %s %s", env, session)
 	switch {

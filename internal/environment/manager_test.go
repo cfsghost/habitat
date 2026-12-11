@@ -34,6 +34,7 @@ type fakeRuntime struct {
 	failList   error
 	hostCPUs   int // 0 means 4
 	failInfo   error
+	failRemove error
 	exitOnRun  bool // containers stop right after starting
 }
 
@@ -116,6 +117,9 @@ func (f *fakeRuntime) StartContainer(_ context.Context, id string) error {
 func (f *fakeRuntime) RemoveContainer(_ context.Context, id string, _ time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRemove != nil {
+		return f.failRemove
+	}
 	delete(f.containers, id)
 	return nil
 }
@@ -212,6 +216,9 @@ type fakeHelper struct {
 	sessions map[string][]helper.Session // by socket
 	started  []helper.SessionRequest
 	far      stream.Conn // the helper's end of the last attached stream
+
+	// When set, a session start says so on entered and waits for release.
+	entered, release chan struct{}
 }
 
 // alive reports whether a running container has this socket's directory mounted.
@@ -314,6 +321,18 @@ func TestCreateStartsContainer(t *testing.T) {
 		"/run/habitat":            "environments/" + e.ID + "/run",
 		"/opt/habitat":            "helper/" + fx.m.cfg.HelperBuild,
 		"/opt/agents/claude-code": "agents/claude-code",
+		// One configuration directory for all, and over one folder of it a
+		// directory of this Environment alone.
+		"/opt/agent-state/claude-code":          "agent-state/claude-code",
+		"/opt/agent-state/claude-code/sessions": "environments/" + e.ID + "/claude-code-sessions",
+	}
+	if s.Env["CLAUDE_CONFIG_DIR"] != "/opt/agent-state/claude-code" || s.Env["CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"] != "web" ||
+		s.Env["HABITAT_ENVIRONMENT"] != "web" || s.Env["DISABLE_UPDATES"] != "1" {
+		t.Errorf("unexpected environment: %v", s.Env)
+	}
+	// Remote Control is on for every session, by a setting the user can change.
+	if data, _ := os.ReadFile(filepath.Join(fx.root, "agent-state/claude-code/settings.json")); !strings.Contains(string(data), `"remoteControlAtStartup": true`) {
+		t.Errorf("settings: %s", data)
 	}
 	if len(s.Mounts) != len(want) {
 		t.Fatalf("mounts: %+v", s.Mounts)
@@ -1126,6 +1145,10 @@ func (h *fakeHelper) StartSession(_ context.Context, socket string, req helper.S
 	}
 	if h.err != nil {
 		return helper.Session{}, h.err
+	}
+	if h.entered != nil {
+		h.entered <- struct{}{}
+		<-h.release
 	}
 	h.started = append(h.started, req)
 	argv := req.Argv

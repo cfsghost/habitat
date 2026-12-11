@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
+	attachpkg "github.com/cfsghost/habitat/internal/attach"
 )
 
 const agentUsage = `usage:
@@ -18,11 +19,20 @@ const agentUsage = `usage:
   habitat agent list
   habitat agent default <version>
   habitat agent remove <version>
+  habitat agent login
+  habitat agent status
+  habitat agent logout
 
 The agent is Claude Code. A version is downloaded once from Anthropic, checked
 against Anthropic's signed release manifest, and shared read-only by every
 environment. The first version installed becomes the default; an environment
-uses the default unless its manifest names a version.`
+uses the default unless its manifest names a version.
+
+login runs Claude Code's own login: it shows an address to open in a browser
+and asks for the code the browser then shows. One login serves every
+environment. Habitat does not see or keep what the login leaves behind; it
+only runs the command. status asks Claude Code whether it is signed in and
+until when.`
 
 const claude = "claude-code"
 
@@ -105,6 +115,78 @@ func ctlAgent(c *api.Client, args []string) error {
 			return err
 		}
 		fmt.Printf("Claude Code %s is removed.\n", args[0])
+		return nil
+	case "login":
+		if len(args) != 0 {
+			return errors.New("unexpected argument\n" + agentUsage)
+		}
+		req := api.LoginRequest{Term: os.Getenv("TERM")}
+		req.Rows, req.Cols = terminalSize()
+		// A container is started for it.
+		dial, cancel := context.WithTimeout(context.Background(), time.Minute)
+		conn, err := c.AgentLogin(dial, claude, req)
+		cancel()
+		if err != nil {
+			return err
+		}
+		code := 0
+		if os.Getenv(streamVar) == "" {
+			if code, err = attachpkg.Run(conn, attachpkg.Login, "login", 0); err != nil {
+				return err
+			}
+		} else if err := relay(conn, attachpkg.Login, "login", silenceLimit); err != nil {
+			return err
+		}
+		if code != 0 {
+			os.Exit(code)
+		}
+		return nil
+	case "status":
+		if len(args) != 0 {
+			return errors.New("unexpected argument\n" + agentUsage)
+		}
+		long, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		l, err := c.AgentLoginStatus(long, claude)
+		if err != nil {
+			return err
+		}
+		if !l.LoggedIn {
+			fmt.Println("Claude Code is not signed in. Sign in with: habitat agent login")
+			os.Exit(1)
+		}
+		how := ""
+		if l.Method != "" {
+			how = " with " + l.Method
+		}
+		if l.Subscription != "" {
+			how += " (" + l.Subscription + ")"
+		}
+		fmt.Printf("Claude Code is signed in%s.\n", how)
+		if t, err := time.Parse(time.RFC3339, l.ExpiresAt); err == nil {
+			days := int(time.Until(t).Hours() / 24)
+			switch {
+			case time.Until(t) <= 0:
+				fmt.Printf("The login was due to be made again on %s. Sign in again with: habitat agent login\n", t.Format("2006-01-02"))
+			case days < 1:
+				fmt.Printf("The login has to be made again today (%s).\n", t.Format(time.RFC3339))
+			default:
+				fmt.Printf("The login has to be made again by %s, in %d days.\n", t.Format("2006-01-02"), days)
+			}
+		} else {
+			fmt.Println("Claude Code names no date by which the login has to be made again.")
+		}
+		return nil
+	case "logout":
+		if len(args) != 0 {
+			return errors.New("unexpected argument\n" + agentUsage)
+		}
+		long, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		if err := c.AgentLogout(long, claude); err != nil {
+			return err
+		}
+		fmt.Println("Claude Code is signed out, in every environment.")
 		return nil
 	default:
 		return fmt.Errorf("unknown agent command %q\n%s", cmd, agentUsage)

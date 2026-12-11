@@ -108,6 +108,10 @@ const usageText = `usage: habitat <command>
   agent list
   agent default <version> the version environments use unless they name one
   agent remove <version>
+  agent login             sign Claude Code in, once for every environment:
+                          open the address it shows and paste the code back
+  agent status            whether Claude Code is signed in, and until when
+  agent logout
 
 Environment variables:
   HABITAT_IMAGE          image of the Habitat container (default habitat:dev)
@@ -142,7 +146,8 @@ func main() {
 		}
 		var c container
 		if c, err = up(cfg, false); err == nil {
-			if args[0] == "session" {
+			// A login needs the terminal as a session does.
+			if args[0] == "session" || (len(args) == 2 && args[0] == "agent" && args[1] == "login") {
 				var code int
 				if code, err = session(c, args); err == nil && code != 0 {
 					os.Exit(code)

@@ -64,6 +64,10 @@ func (m *Manager) SessionStart(ctx context.Context, name string, req api.Session
 		// running, after which it is found among the sessions.
 		m.agents.RLock()
 		defer m.agents.RUnlock()
+		// And no other Claude Code starts, and no workspace is marked as
+		// trusted, until this one is running and can be found: see trust.
+		m.trustMu.Lock()
+		defer m.trustMu.Unlock()
 		if hreq.Argv, hreq.Env, err = m.agentCommand(ctx, &e, req); err != nil {
 			return none, err
 		}

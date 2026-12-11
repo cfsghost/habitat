@@ -26,10 +26,11 @@ if docker container inspect "$RUN" >/dev/null 2>&1 || docker volume inspect "$RU
   fail "something named $RUN already exists; nothing was changed. Run the test again"
 fi
 
-# Removes what this run created: Environment containers carrying this run's
-# instance label, then the three resources named after this run.
+# Removes what this run created: Environment and utility containers carrying
+# this run's instance label, then the three resources named after this run.
 cleanup() {
-  for c in $(docker ps -aq --filter "label=io.habitat.instance=$RUN" --filter label=io.habitat.role=environment); do
+  for c in $(docker ps -aq --filter "label=io.habitat.instance=$RUN" --filter label=io.habitat.role=environment) \
+           $(docker ps -aq --filter "label=io.habitat.instance=$RUN" --filter label=io.habitat.role=utility); do
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
   docker rm -f "$RUN" >/dev/null 2>&1 || true
@@ -278,7 +279,25 @@ record() {
 for v in 9.9.1 9.9.2; do
   docker exec -i "$RUN" sh -c "mkdir -p /data/agents/claude-code/$v && cat > /data/agents/claude-code/$v/claude" <<EOF2
 #!/bin/sh
+# The login commands, as far as Habitat uses them. The "login" is a file of
+# this stand-in's own making.
+login="\$CLAUDE_CONFIG_DIR/stand-in-login"
+case "\$1 \$2" in
+"auth status")
+  if [ -f "\$login" ]; then
+    echo '{"loggedIn": true, "authMethod": "claude.ai", "email": "someone@example.com", "subscriptionType": "max", "loginExpiresAt": "2099-01-01T00:00:00.000Z"}'
+    exit 0
+  fi
+  echo '{"loggedIn": false, "authMethod": "none"}'; exit 1;;
+"auth login")
+  printf 'Open https://example.invalid/login and paste code here: '
+  read -r code
+  [ "\$code" = ok ] || { echo "wrong code"; exit 3; }
+  echo yes > "\$login"; echo "Login successful"; exit 0;;
+"auth logout") rm -f "\$login"; exit 0;;
+esac
 printf 'version=$v args=%s updates=%s\\n' "\$*" "\$DISABLE_UPDATES" > claude-ran
+printf 'config=%s prefix=%s\\n' "\$CLAUDE_CONFIG_DIR" "\$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX" > claude-env
 exec sleep 600
 EOF2
   record $v
@@ -322,6 +341,54 @@ i=0; until inside test -S /tmp/stand-in.sock; do i=$((i+1)); [ $i -lt 50 ] || fa
 expect_fail "is running in an environment" $H agent remove 9.9.3
 $H session stop web byhand >/dev/null
 $H agent remove 9.9.3 >/dev/null
+
+step "one login serves every environment, and Habitat only starts it"
+utilities() { docker ps -aq --filter "label=io.habitat.instance=$RUN" --filter label=io.habitat.role=utility; }
+gone() { # the container a login command ran in is removed, and its directory
+  i=0
+  until [ -z "$(utilities)" ] && docker exec "$RUN" sh -c 'test -z "$(ls /data/utility)"'; do
+    i=$((i+1)); [ $i -lt 50 ] || fail "a utility container stayed after $1"; sleep 0.1
+  done
+}
+cfg=/opt/agent-state/claude-code
+expect_fail "not signed in" $H agent status
+gone "status"
+# Left half way, nothing stays and nobody is signed in.
+expect_fail "cancelled" $H agent login </dev/null
+gone "a cancelled login"
+if (echo wrong; sleep 2) | $H agent login >/dev/null 2>&1; then fail "a login that failed was reported as done"; fi
+expect_fail "not signed in" $H agent status
+# The user's terminal reaches Claude Code's own login command.
+out=$( (echo ok; sleep 2) | $H agent login 2>&1) || fail "login failed: $out"
+case "$out" in *"paste code here"*"Login successful"*) ;; *) fail "the login did not show: $out";; esac
+gone "login"
+out=$($H agent status) || fail "status after login: $out"
+case "$out" in *"signed in with claude.ai (max)"*2099-01-01*) ;; *) fail "status: $out";; esac
+case "$out" in *example.com*) fail "status passes on whose account it is: $out";; esac
+# The utility container had no environment's files; both environments have
+# the login, and each has its own folder for what Claude Code names by
+# process ID.
+for e in web from-file; do
+  $H env exec $e -- test -f $cfg/stand-in-login || fail "$e does not see the login"
+done
+$H env exec web -- sh -c "echo web > $cfg/sessions/123.json"
+if $H env exec from-file -- test -e $cfg/sessions/123.json 2>/dev/null; then fail "the sessions folder is shared"; fi
+# Remote Control is on for every session, by Claude Code's own setting.
+$H env exec web -- cat $cfg/settings.json | grep -q '"remoteControlAtStartup": true' || fail "Remote Control is not on"
+# A session is given the shared directory and a name that starts with its
+# environment's, and its workspace is trusted before it starts.
+for e in web from-file; do
+  $H env exec $e -- rm -f claude-env
+  $H session start $e --claude --name login-check --detach >/dev/null
+  i=0; until got=$($H env exec $e -- cat claude-env 2>/dev/null); do i=$((i+1)); [ $i -lt 50 ] || fail "Claude Code did not start in $e"; sleep 0.1; done
+  [ "$got" = "config=$cfg prefix=$e" ] || fail "$e started with: $got"
+  $H env exec web -- cat $cfg/.claude.json | grep -q "\"/workspace/$e\":{\"hasTrustDialogAccepted\":true}" || fail "the workspace of $e is not trusted"
+  $H session stop $e login-check >/dev/null
+done
+if inside test -e /home/dev/.claude; then fail "Claude Code's files are in HOME, not in the shared directory"; fi
+$H agent logout >/dev/null
+expect_fail "not signed in" $H agent status
+gone "logout"
 
 step "an incomplete installation is refused, not run"
 docker exec "$RUN" chmod 444 /data/agents/claude-code/9.9.1/claude

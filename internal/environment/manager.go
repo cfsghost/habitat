@@ -15,6 +15,7 @@ import (
 
 	"github.com/cfsghost/habitat/internal/api"
 	"github.com/cfsghost/habitat/internal/claudecode"
+	"github.com/cfsghost/habitat/internal/claudecode/shared"
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
@@ -29,11 +30,22 @@ const (
 	LabelEnvName  = "io.habitat.environment.name"
 	// LabelHelper names the helper build the container was started with.
 	LabelHelper = "io.habitat.helper"
-	// LabelAgents is set on containers that have the agent programs mounted.
+	// LabelAgents says what a container has mounted for agents: "1" the
+	// agent programs, "2" also Claude Code's shared configuration directory.
 	LabelAgents = "io.habitat.agents"
+	// LabelAgentVersion names the version of Claude Code a utility container
+	// was started to run.
+	LabelAgentVersion = "io.habitat.agent.version"
+	// LabelUtility is a utility container's own ID.
+	LabelUtility = "io.habitat.utility"
 
 	RoleEnvironment = "environment"
 	RoleBase        = "base"
+	// RoleUtility is a short-lived container that runs Claude Code's own
+	// login commands and has no Environment's data (design 6.2).
+	RoleUtility = "utility"
+
+	agentsMounted = "2"
 )
 
 // Fixed paths inside an Environment container.
@@ -117,6 +129,15 @@ type Manager struct {
 	// agents is held for reading while an agent session starts and for
 	// writing while a version is removed.
 	agents sync.RWMutex
+
+	// login is held while a login runs: one at a time.
+	login sync.Mutex
+	// utilities are the utility containers this process has running, by ID.
+	// trustMu is held while a workspace is marked as trusted and while a
+	// Claude Code is being started, so that neither happens during the other.
+	trustMu   sync.Mutex
+	utilMu    sync.Mutex
+	utilities map[string]bool
 }
 
 // NewManager returns a Manager.
@@ -321,7 +342,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 				// is replaced below.
 				if e.Phase == PhaseProvisioning {
 					if c, ok := m.runningContainer(ctx, e); ok && c.Labels[LabelHelper] != "" {
-						err := m.waitForHelper(ctx, e, c.ID)
+						err := m.waitForHelper(ctx, m.socket(e.ID), c.ID)
 						if err == nil {
 							return m.save(ctx, e, func(e *store.Environment) {
 								e.Phase, e.LastError, e.ContainerID = PhaseRunning, "", c.ID
@@ -345,6 +366,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 			m.log.Error("reconcile", "environment", row.Name, "error", err)
 		}
 	}
+	m.cleanUtilities(ctx)
 	if err := m.pruneHelpers(ctx); err != nil {
 		m.log.Error("remove unused helper builds", "error", err)
 	}
@@ -534,11 +556,25 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 			return none, fmt.Errorf("the environment's %s directory is missing from the data volume", d)
 		}
 	}
+	// Claude Code's configuration directory, and this Environment's own
+	// directory that covers one folder of it. An Environment from before
+	// there was one gets it here.
+	if err := shared.Prepare(m.cfg.DataRoot, m.cfg.UID, m.cfg.GID); err != nil {
+		return none, fmt.Errorf("prepare Claude Code's configuration directory: %w", err)
+	}
+	if err := shared.PrepareEnvironment(m.dir(e.ID), m.cfg.UID, m.cfg.GID); err != nil {
+		return none, fmt.Errorf("prepare the environment's directory for Claude Code: %w", err)
+	}
 	network := self.Name
 	if err := m.rt.EnsureNetwork(ctx, network, map[string]string{LabelInstance: self.Name}); err != nil {
 		return none, err
 	}
 	workspace := path.Join(WorkspaceRoot, e.Name)
+	env := shared.Env()
+	env["HABITAT_ENVIRONMENT"] = e.Name
+	// The name a session is listed under in the Claude apps starts with
+	// this. It is Claude Code's default too, the host name, said outright.
+	env["CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"] = e.Name
 	sub := func(name string) string { return path.Join("environments", e.ID, name) }
 	return runtime.ContainerSpec{
 		Name:     self.Name + "-env-" + e.Name,
@@ -554,14 +590,14 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 		// An init process as PID 1 reaps what sessions leave behind.
 		Init:       true,
 		WorkingDir: workspace,
-		Env:        map[string]string{"HABITAT_ENVIRONMENT": e.Name},
+		Env:        env,
 		Labels: map[string]string{
 			LabelRole:     RoleEnvironment,
 			LabelInstance: self.Name,
 			LabelEnvID:    e.ID,
 			LabelEnvName:  e.Name,
 			LabelHelper:   m.cfg.HelperBuild,
-			LabelAgents:   "1",
+			LabelAgents:   agentsMounted,
 		},
 		Mounts: []runtime.Mount{
 			{Volume: self.DataVolume, Subpath: sub("workspace"), Target: workspace, NoCopy: true},
@@ -575,6 +611,13 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 			// session runs is decided when it starts, so a new version needs
 			// no new container.
 			{Volume: self.DataVolume, Subpath: claudecode.StoreDir, Target: claudecode.MountDir, ReadOnly: true, NoCopy: true},
+			// Claude Code's configuration directory, the same one in every
+			// Environment: one login serves them all (design 6.2).
+			{Volume: self.DataVolume, Subpath: shared.StoreDir, Target: shared.MountDir, NoCopy: true},
+			// One folder of it holds files named by process ID alone, and
+			// process IDs repeat between containers. Each Environment has
+			// its own directory there.
+			{Volume: self.DataVolume, Subpath: sub(shared.EnvSessions), Target: path.Join(shared.MountDir, shared.Sessions), NoCopy: true},
 		},
 		Network: network,
 		CPUs:    mf.Resources.CPUs,
@@ -599,7 +642,7 @@ func (m *Manager) startContainer(ctx context.Context, e *store.Environment, spec
 	if err := m.rt.StartContainer(ctx, id); err != nil {
 		return id, err
 	}
-	return id, m.waitForHelper(ctx, e, id)
+	return id, m.waitForHelper(ctx, m.socket(e.ID), id)
 }
 
 // prepareRunDir gives the run directory to the Environment's user, who runs
@@ -626,7 +669,7 @@ func (m *Manager) prepareRunDir(id string) error {
 // waitForHelper returns once the helper in the container answers as the
 // expected user, and with an error if the container stops or the helper stays
 // silent.
-func (m *Manager) waitForHelper(ctx context.Context, e *store.Environment, id string) error {
+func (m *Manager) waitForHelper(ctx context.Context, socket, id string) error {
 	wait := m.cfg.HelperWait
 	if wait == 0 {
 		wait = DefaultHelperWait
@@ -642,7 +685,7 @@ func (m *Manager) waitForHelper(ctx context.Context, e *store.Environment, id st
 			return fmt.Errorf("container stopped right after starting: %s", describe(st))
 		}
 		try, cancel := context.WithTimeout(ctx, 2*time.Second)
-		info, err := m.hp.Info(try, m.socket(e.ID))
+		info, err := m.hp.Info(try, socket)
 		cancel()
 		if err == nil {
 			if info.UID != m.cfg.UID {

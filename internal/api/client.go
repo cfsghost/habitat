@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/coder/websocket"
 
@@ -97,9 +98,29 @@ func (c *Client) RemoveSession(ctx context.Context, name, session string) (Sessi
 
 // Attach connects to a session's terminal. ctx bounds only the connecting.
 func (c *Client) Attach(ctx context.Context, name, session string) (stream.Conn, error) {
-	ws, resp, err := websocket.Dial(ctx,
-		"ws://habitat/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session)+"/attach",
-		&websocket.DialOptions{HTTPClient: c.http})
+	return c.stream(ctx, "/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session)+"/attach")
+}
+
+// AgentLogin starts the agent's own login command and connects to its
+// terminal. ctx bounds only the connecting. Closing the connection ends it.
+func (c *Client) AgentLogin(ctx context.Context, agent string, req LoginRequest) (stream.Conn, error) {
+	q := url.Values{"term": {req.Term}, "rows": {strconv.Itoa(int(req.Rows))}, "cols": {strconv.Itoa(int(req.Cols))}}
+	return c.stream(ctx, "/v1/agents/"+url.PathEscape(agent)+"/login/attach?"+q.Encode())
+}
+
+// AgentLoginStatus asks the agent whether it is signed in.
+func (c *Client) AgentLoginStatus(ctx context.Context, agent string) (Login, error) {
+	var v Login
+	return v, c.do(ctx, http.MethodGet, "/v1/agents/"+url.PathEscape(agent)+"/login", nil, &v)
+}
+
+// AgentLogout ends the agent's login, for every Environment.
+func (c *Client) AgentLogout(ctx context.Context, agent string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/agents/"+url.PathEscape(agent)+"/login", nil, nil)
+}
+
+func (c *Client) stream(ctx context.Context, path string) (stream.Conn, error) {
+	ws, resp, err := websocket.Dial(ctx, "ws://habitat"+path, &websocket.DialOptions{HTTPClient: c.http})
 	if err != nil {
 		if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 			var e Error

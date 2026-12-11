@@ -71,10 +71,50 @@ agents:
 	if want := []string{"/opt/agents/claude-code/2.1.200/claude", "--continue"}; !reflect.DeepEqual(got.Argv, want) {
 		t.Errorf("argv %q", got.Argv)
 	}
-	// The program never tries to replace itself.
-	if got.Kind != AgentClaudeCode || got.Env["DISABLE_UPDATES"] != "1" || got.Env["DISABLE_AUTOUPDATER"] != "1" || len(got.Env) != 2 {
+	// The program never tries to replace itself, and uses the shared
+	// configuration directory.
+	if got.Kind != AgentClaudeCode || got.Env["DISABLE_UPDATES"] != "1" || got.Env["DISABLE_AUTOUPDATER"] != "1" ||
+		got.Env["CLAUDE_CONFIG_DIR"] != "/opt/agent-state/claude-code" || len(got.Env) != 3 {
 		t.Errorf("%+v", got)
 	}
+	// Before it starts, the helper is asked to mark the workspace as
+	// trusted. Habitat does not open Claude Code's files itself.
+	trust := []string{"/opt/habitat/helper", "claude-code", "trust", "--config", "/opt/agent-state/claude-code", "--workspace", "/workspace/plain"}
+	// Both Environments are first asked whether Claude Code runs in them.
+	if n := len(fx.hp.execs); n != 3 || !reflect.DeepEqual(fx.hp.execs[n-1].Argv, trust) || fx.hp.execs[0].Argv[0] != "/bin/sh" {
+		t.Errorf("execs: %+v", fx.hp.execs)
+	}
+	// While Claude Code runs anywhere it may be writing the same file, so
+	// the file is left alone and Claude Code asks its own question. The
+	// same holds when that cannot be told.
+	trusted := func() (n int) {
+		for _, x := range fx.hp.execs {
+			if len(x.Argv) > 2 && x.Argv[2] == "trust" {
+				n++
+			}
+		}
+		return n
+	}
+	fx.hp.result = helper.ExecResult{Stdout: []byte("/opt/agents/claude-code/2.1.100/claude\n")}
+	if _, err := fx.m.SessionStart(ctx, "plain", claude); err != nil {
+		t.Fatal(err)
+	}
+	fx.hp.result = helper.ExecResult{ExitCode: 2}
+	if _, err := fx.m.SessionStart(ctx, "plain", claude); err != nil {
+		t.Fatal(err)
+	}
+	if trusted() != 1 {
+		t.Errorf("the state file was changed while Claude Code may be running: %+v", fx.hp.execs)
+	}
+	fx.hp.result = helper.ExecResult{}
+	fx.hp.started = fx.hp.started[:1]
+	// If that fails, the session starts all the same.
+	fx.hp.result = helper.ExecResult{ExitCode: 1, Stderr: []byte("helper: the state file cannot be read")}
+	if _, err := fx.m.SessionStart(ctx, "plain", claude); err != nil {
+		t.Fatal(err)
+	}
+	fx.hp.result = helper.ExecResult{}
+	fx.hp.started = fx.hp.started[:1]
 
 	// With one: its version and settings, then this start's arguments.
 	fx.install(t, "2.1.100")
@@ -96,6 +136,9 @@ agents:
 	// A version stays while it runs anywhere, however it was started: what
 	// counts is the programs of the container's processes, not the sessions.
 	if _, err := fx.m.SessionRemove(ctx, "pinned", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.m.SessionRemove(ctx, "plain", "2"); err != nil {
 		t.Fatal(err)
 	}
 	fx.hp.result = helper.ExecResult{Stdout: []byte("/usr/bin/bash\n/opt/agents/claude-code/2.1.100/claude\n")}
@@ -154,14 +197,21 @@ func TestAgentSessionNeedsTheMount(t *testing.T) {
 	if _, err := fx.m.AgentSetDefault(ctx, AgentClaudeCode, "2.1.200"); err != nil {
 		t.Fatal(err)
 	}
-	fx.rt.mu.Lock()
-	for _, c := range fx.rt.containers {
-		delete(c.spec.Labels, LabelAgents)
-	}
-	fx.rt.mu.Unlock()
-	_, err := fx.m.SessionStart(ctx, "old", api.SessionRequest{Agent: AgentClaudeCode})
-	if !errors.Is(err, api.ErrConflict) || !strings.Contains(err.Error(), "habitat env rebuild old") || len(fx.hp.started) != 0 {
-		t.Fatalf("%v", err)
+	// "1" is a container that has the program but not the shared
+	// configuration directory: it would keep a login of its own.
+	for _, old := range []string{"", "1"} {
+		fx.rt.mu.Lock()
+		for _, c := range fx.rt.containers {
+			c.spec.Labels[LabelAgents] = old
+			if old == "" {
+				delete(c.spec.Labels, LabelAgents)
+			}
+		}
+		fx.rt.mu.Unlock()
+		_, err := fx.m.SessionStart(ctx, "old", api.SessionRequest{Agent: AgentClaudeCode})
+		if !errors.Is(err, api.ErrConflict) || !strings.Contains(err.Error(), "habitat env rebuild old") || len(fx.hp.started) != 0 || len(fx.hp.execs) != 0 {
+			t.Fatalf("%q: %v", old, err)
+		}
 	}
 	if _, err := fx.m.Rebuild(ctx, "old"); err != nil {
 		t.Fatal(err)
@@ -228,5 +278,48 @@ func TestAgentRemoveWaitsForItsVersionOnly(t *testing.T) {
 	close(release)
 	if err := <-installed; err == nil {
 		t.Error("installed from a source that has nothing")
+	}
+}
+
+// While one Claude Code is being started, no other workspace is marked as
+// trusted: the one being started is not yet there to be found, and it writes
+// the same file.
+func TestTrustWaitsForAStartingSession(t *testing.T) {
+	fx := setup(t)
+	fx.create(t, "name: one\nagents:\n  - type: claude-code")
+	fx.create(t, "name: two\nagents:\n  - type: claude-code")
+	fx.install(t, "2.1.100")
+	if _, err := fx.m.AgentSetDefault(ctx, AgentClaudeCode, "2.1.100"); err != nil {
+		t.Fatal(err)
+	}
+	claude := api.SessionRequest{Agent: AgentClaudeCode}
+	fx.hp.entered, fx.hp.release = make(chan struct{}), make(chan struct{})
+	done := make(chan error, 2)
+	go func() { _, err := fx.m.SessionStart(ctx, "one", claude); done <- err }()
+	<-fx.hp.entered
+	asked := len(fx.hp.execs)
+	go func() { _, err := fx.m.SessionStart(ctx, "two", claude); done <- err }()
+	select {
+	case <-fx.hp.entered:
+		t.Fatal("a second Claude Code was started while the first was starting")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if len(fx.hp.execs) != asked {
+		t.Fatalf("the helper was asked while a session was starting: %+v", fx.hp.execs[asked:])
+	}
+	// The first is running now, and the second start finds it.
+	fx.hp.result = helper.ExecResult{Stdout: []byte("/opt/agents/claude-code/2.1.100/claude\n")}
+	fx.hp.release <- struct{}{}
+	<-fx.hp.entered
+	fx.hp.release <- struct{}{}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, x := range fx.hp.execs[asked:] {
+		if len(x.Argv) > 2 && x.Argv[2] == "trust" {
+			t.Errorf("the state file was changed while Claude Code runs: %q", x.Argv)
+		}
 	}
 }

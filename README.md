@@ -51,11 +51,16 @@ bin/habitat agent install                          # the latest version; or: sta
 bin/habitat agent list
 bin/habitat agent default 2.1.332                  # the version Environments use unless their manifest names one
 bin/habitat agent remove 2.1.300                   # refused while it is the default or runs in an Environment
+bin/habitat agent login                            # sign in to Claude once, for every Environment
+bin/habitat agent status                           # whether there is a login, and when it expires
+bin/habitat agent logout
 bin/habitat session start web --claude             # Claude Code in the Environment, attached
 bin/habitat session start web --claude -- --continue
 ```
 
-A download is installed only if its release manifest is signed by Anthropic's release key and the executable has the size and checksum that manifest states. An Environment's manifest can pin the version and set how Claude Code is launched:
+A download is installed only if its release manifest is signed by Anthropic's release key and the executable has the size and checksum that manifest states.
+
+`agent login` runs Claude Code's own login in a short-lived container and connects your terminal to it. Habitat does not read or store the login. Every Environment uses it. Remote Control is on by default: Habitat writes `remoteControlAtStartup: true` once, into the shared `settings.json` when there is none, and does not change that file afterwards, so you can turn it off there. The names Claude Code makes up for Remote Control sessions are set to start with the Environment's name; a session you name yourself keeps the name you gave it. An Environment created before this needs `habitat env rebuild <name>` once. An Environment's manifest can pin the version and set how Claude Code is launched:
 
 ```yaml
 name: web

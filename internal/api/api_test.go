@@ -161,3 +161,84 @@ func TestSessionAttachOverTheAPI(t *testing.T) {
 		t.Error("the stream outlived the server")
 	}
 }
+
+type fakeLogin struct {
+	Environments
+	far      stream.Conn
+	asked    LoginRequest
+	loggedIn bool
+}
+
+func (f *fakeLogin) AgentLogin(_ context.Context, agent string, req LoginRequest) (stream.Conn, error) {
+	if agent != "claude-code" {
+		return nil, fmt.Errorf("%w: no such agent: %q", ErrInvalid, agent)
+	}
+	near, far := stream.Pair()
+	f.far, f.asked = far, req
+	return near, nil
+}
+
+func (f *fakeLogin) AgentLoginStatus(context.Context, string) (Login, error) {
+	return Login{Agent: "claude-code", LoggedIn: f.loggedIn, Method: "claude.ai"}, nil
+}
+
+func (f *fakeLogin) AgentLogout(context.Context, string) error {
+	f.loggedIn = false
+	return nil
+}
+
+// The login is a terminal stream like a session's, and the two questions
+// beside it are plain requests.
+func TestLoginOverTheAPI(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hbt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "h.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	envs := &fakeLogin{loggedIn: true}
+	srv := &Server{Store: fakeStore{}, Docker: fakeDocker{}, Environments: envs, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	go srv.Serve(ctx, sock)
+	c := NewClient(sock)
+	for i := 0; ; i++ {
+		if _, err = c.Version(ctx); err == nil {
+			break
+		}
+		if i > 100 {
+			t.Fatalf("server did not answer: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := c.AgentLogin(ctx, "codex", LoginRequest{}); err == nil || !strings.Contains(err.Error(), "no such agent") {
+		t.Errorf("a refusal did not arrive as one: %v", err)
+	}
+	conn, err := c.AgentLogin(ctx, "claude-code", LoginRequest{Term: "xterm-256color", Rows: 40, Cols: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if envs.asked != (LoginRequest{Term: "xterm-256color", Rows: 40, Cols: 120}) {
+		t.Errorf("asked with %+v", envs.asked)
+	}
+	conn.Send(ctx, stream.Frame{Type: stream.Input, Data: []byte("code")})
+	if f, err := envs.far.Recv(ctx); err != nil || string(f.Data) != "code" {
+		t.Fatalf("%+v, %v", f, err)
+	}
+	envs.far.Send(ctx, stream.Frame{Type: stream.Output, Data: []byte("Login successful")})
+	if f, err := conn.Recv(ctx); err != nil || string(f.Data) != "Login successful" {
+		t.Fatalf("%+v, %v", f, err)
+	}
+
+	if l, err := c.AgentLoginStatus(ctx, "claude-code"); err != nil || !l.LoggedIn || l.Method != "claude.ai" {
+		t.Fatalf("%+v, %v", l, err)
+	}
+	if err := c.AgentLogout(ctx, "claude-code"); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := c.AgentLoginStatus(ctx, "claude-code"); err != nil || l.LoggedIn {
+		t.Fatalf("%+v, %v", l, err)
+	}
+}

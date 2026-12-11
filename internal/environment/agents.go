@@ -3,11 +3,13 @@ package environment
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
 	"github.com/cfsghost/habitat/internal/claudecode"
+	"github.com/cfsghost/habitat/internal/claudecode/shared"
 	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/store"
 )
@@ -59,9 +61,11 @@ func (m *Manager) agentCommand(ctx context.Context, e *store.Environment, req ap
 	if _, err := cc.Installed(version); err != nil {
 		return nil, nil, fmt.Errorf("environment %q asks for a version that is not there: %w", e.Name, err)
 	}
-	// A container from before agents were mounted cannot see the program.
-	if c, ok := m.runningContainer(ctx, e); ok && c.Labels[LabelAgents] == "" {
-		return nil, nil, fmt.Errorf("%w: the container of environment %q was created by an older Habitat and cannot see Claude Code. Run: habitat env rebuild %s", api.ErrConflict, e.Name, e.Name)
+	// A container from before agents were mounted cannot see the program,
+	// and one from before the shared directory was mounted would keep a
+	// login and a history of its own.
+	if c, ok := m.runningContainer(ctx, e); ok && c.Labels[LabelAgents] != agentsMounted {
+		return nil, nil, fmt.Errorf("%w: the container of environment %q was created by an older Habitat and does not have what Claude Code needs. Run: habitat env rebuild %s", api.ErrConflict, e.Name, e.Name)
 	}
 	argv = []string{claudecode.Path(version)}
 	if a.PermissionMode != "" {
@@ -71,9 +75,55 @@ func (m *Manager) agentCommand(ctx context.Context, e *store.Environment, req ap
 		argv = append(argv, "--model", a.Model)
 	}
 	argv = append(append(argv, a.Args...), req.Argv...)
-	// The program is on a read-only mount and its version is Habitat's to
-	// choose (design 5.5), so it must not try to replace itself.
-	return argv, map[string]string{"DISABLE_UPDATES": "1", "DISABLE_AUTOUPDATER": "1"}, nil
+	m.trust(ctx, e)
+	return argv, shared.Env(), nil
+}
+
+// trust records, before Claude Code starts, that the Environment's workspace
+// is a trusted folder, so that a session does not open with a question
+// nobody may be there to answer. The folder is the Environment's own and
+// holds what the user put there.
+//
+// The record is in a file Claude Code writes, in a directory every
+// Environment can write. Habitat, which holds the Docker socket, does not
+// read it: the helper makes the change inside the Environment, as its user.
+// If that fails the session starts all the same and Claude Code asks.
+//
+// Claude Code rewrites the whole file while it runs, and so does this change,
+// so one of them could undo what the other just wrote. Two things keep that
+// from happening. Habitat makes one such change at a time, which also covers
+// two Environments started at the same moment. And it makes none while Claude
+// Code runs anywhere, in an Environment or for a login, or while that cannot
+// be told: then Claude Code asks its question, and records the answer itself.
+// The caller holds trustMu from before this check until the helper has
+// answered that the new Claude Code is running, where the next check finds
+// it, and a utility container is created under the same lock. So nothing
+// Habitat starts can begin between the check and the change, or go unseen by
+// the next check. A Claude Code started by hand in that instant is not
+// excluded; shared.Trust says what is done about it.
+func (m *Manager) trust(ctx context.Context, e *store.Environment) {
+	if busy, err := m.claudeCodeRuns(ctx, ""); busy {
+		m.log.Info("the workspace is not marked as trusted while Claude Code is running; it will ask", "environment", e.Name)
+		return
+	} else if err != nil {
+		m.log.Warn("the workspace is not marked as trusted: cannot tell whether Claude Code is running", "environment", e.Name, "error", err)
+		return
+	}
+	one, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := m.hp.Exec(one, m.socket(e.ID), helper.ExecRequest{
+		Argv: []string{
+			path.Join(HelperDir, helper.BinaryName), "claude-code", "trust",
+			"--config", shared.MountDir, "--workspace", path.Join(WorkspaceRoot, e.Name),
+		},
+		TimeoutSeconds: 10,
+	})
+	switch {
+	case err != nil:
+		m.log.Warn("cannot mark the workspace as trusted", "environment", e.Name, "error", err)
+	case res.ExitCode != 0 || res.TimedOut:
+		m.log.Warn("cannot mark the workspace as trusted", "environment", e.Name, "exitCode", res.ExitCode, "output", printable(string(res.Stderr), 300))
+	}
 }
 
 func agentVersion(r claudecode.Release, def string) api.AgentVersion {
@@ -179,17 +229,34 @@ const listPrograms = `for p in /proc/[0-9]*/exe; do readlink "$p" 2>/dev/null; d
 // inside the Environment, so an Environment can hide that it runs a version;
 // what it loses by that is its own running program.
 func (m *Manager) agentInUse(ctx context.Context, version string) (bool, error) {
+	return m.claudeCodeRuns(ctx, version)
+}
+
+// claudeCodeRuns reports whether Claude Code runs anywhere: in a utility
+// container or as a process of a running Environment. With a version, only
+// that version counts.
+func (m *Manager) claudeCodeRuns(ctx context.Context, version string) (bool, error) {
 	rows, err := m.st.Environments(ctx)
 	if err != nil {
 		return false, err
 	}
-	dir := claudecode.MountDir + "/" + version + "/"
+	if used, err := m.utilityUses(ctx, version); used || err != nil {
+		return used, err
+	}
+	dir := claudecode.MountDir + "/"
+	if version != "" {
+		dir += version + "/"
+	}
+	which := ""
+	if version != "" {
+		which = " " + version
+	}
 	for _, e := range rows {
 		if m.observe(ctx, &e).Phase != PhaseRunning {
 			continue
 		}
 		unknown := func(why any) (bool, error) {
-			return false, fmt.Errorf("%w: cannot tell whether environment %q still runs Claude Code %s: %v", api.ErrConflict, e.Name, version, why)
+			return false, fmt.Errorf("%w: cannot tell whether environment %q still runs Claude Code%s: %v", api.ErrConflict, e.Name, which, why)
 		}
 		one, cancel := context.WithTimeout(ctx, 15*time.Second)
 		res, err := m.hp.Exec(one, m.socket(e.ID), helper.ExecRequest{Argv: []string{"/bin/sh", "-c", listPrograms}, TimeoutSeconds: 10})
