@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"text/tabwriter"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
 	"github.com/cfsghost/habitat/internal/api"
 	"github.com/cfsghost/habitat/internal/environment"
+	"github.com/cfsghost/habitat/internal/helper"
 )
 
 const envUsage = `usage:
@@ -23,7 +25,8 @@ const envUsage = `usage:
   habitat env start <name>
   habitat env stop <name>
   habitat env rebuild <name>
-  habitat env delete <name> --yes`
+  habitat env delete <name> --yes
+  habitat env exec <name> [--timeout SECONDS] -- <command> [arguments...]`
 
 // errFailed makes the command exit non-zero after the outcome was printed.
 var errFailed = errors.New("the environment is not running")
@@ -199,4 +202,51 @@ func parseWithName(fs *flag.FlagSet, args []string) (string, error) {
 		return "", errors.New("expected exactly one environment name\n" + envUsage)
 	}
 	return names[0], nil
+}
+
+// envExec runs one command in an Environment, prints what it printed, and
+// exits with its exit code.
+func envExec(c *api.Client, args []string) error {
+	fs := flag.NewFlagSet("env exec", flag.ContinueOnError)
+	timeout := fs.Int("timeout", helper.DefaultExecTimeout, "seconds after which the command is ended")
+	fs.SetOutput(io.Discard)
+	// Flags may come before or after the name. Everything after the name that
+	// is not one of them, or that follows "--", is the command.
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("%v\n%s", err, envUsage)
+	}
+	if fs.NArg() == 0 {
+		return errors.New("expected an environment name\n" + envUsage)
+	}
+	name := fs.Arg(0)
+	if err := fs.Parse(fs.Args()[1:]); err != nil {
+		return fmt.Errorf("%v\n%s", err, envUsage)
+	}
+	argv := fs.Args()
+	if len(argv) == 0 {
+		return errors.New("missing command\n" + envUsage)
+	}
+	if *timeout < 1 || *timeout > helper.MaxExecTimeout {
+		return fmt.Errorf("--timeout must be between 1 and %d seconds", helper.MaxExecTimeout)
+	}
+	// Room for the command to be ended and its output to come back.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeout)*time.Second+30*time.Second)
+	defer cancel()
+	res, err := c.Exec(ctx, name, api.ExecRequest{Argv: argv, TimeoutSeconds: *timeout})
+	if err != nil {
+		return err
+	}
+	os.Stdout.Write(res.Stdout)
+	os.Stderr.Write(res.Stderr)
+	if res.StdoutTruncated || res.StderrTruncated {
+		fmt.Fprintf(os.Stderr, "habitat: output beyond %d bytes was dropped\n", helper.MaxOutput)
+	}
+	if res.TimedOut {
+		fmt.Fprintf(os.Stderr, "habitat: the command was ended after %d seconds\n", *timeout)
+		os.Exit(124)
+	}
+	if res.ExitCode != 0 {
+		os.Exit(res.ExitCode)
+	}
+	return nil
 }

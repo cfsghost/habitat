@@ -61,6 +61,13 @@ func (c *Client) DeleteEnvironment(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/v1/environments/"+url.PathEscape(name), nil, nil)
 }
 
+// Exec runs a command in an Environment and returns its output.
+func (c *Client) Exec(ctx context.Context, name string, req ExecRequest) (ExecResult, error) {
+	var res ExecResult
+	err := c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/exec", req, &res)
+	return res, err
+}
+
 func (c *Client) get(ctx context.Context, path string, out any) error {
 	return c.do(ctx, http.MethodGet, path, nil, out)
 }

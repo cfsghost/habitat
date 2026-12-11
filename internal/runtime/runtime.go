@@ -29,10 +29,14 @@ type Mount struct {
 
 // ContainerSpec is everything needed to create a container.
 type ContainerSpec struct {
-	Name       string
-	Hostname   string
-	Image      string
+	Name     string
+	Hostname string
+	Image    string
+	// Entrypoint, when set, replaces the image's own, so the image has no say
+	// in what the container's main process is. Command is its arguments.
+	Entrypoint []string
 	Command    []string
+	User       string // "uid:gid"; empty means the image's own user
 	WorkingDir string
 	Env        map[string]string
 	Labels     map[string]string
@@ -53,8 +57,9 @@ type ContainerState struct {
 
 // Container identifies a container found by label.
 type Container struct {
-	ID   string
-	Name string
+	ID     string
+	Name   string
+	Labels map[string]string
 }
 
 // Self describes the container this process runs in.

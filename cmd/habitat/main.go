@@ -82,6 +82,8 @@ const usageText = `usage: habitat <command>
   env stop <name>
   env rebuild <name>      replace the container; workspace, HOME and tools are kept
   env delete <name> --yes
+  env exec <name> [--timeout SECONDS] -- <command> [arguments...]
+                          run a command in the environment and print its output
 
 Environment variables:
   HABITAT_IMAGE          image of the Habitat container (default habitat:dev)

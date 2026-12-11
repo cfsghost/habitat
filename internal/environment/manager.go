@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
 )
@@ -24,6 +25,8 @@ const (
 	LabelInstance = "io.habitat.instance"
 	LabelEnvID    = "io.habitat.environment.id"
 	LabelEnvName  = "io.habitat.environment.name"
+	// LabelHelper names the helper build the container was started with.
+	LabelHelper = "io.habitat.helper"
 
 	RoleEnvironment = "environment"
 	RoleBase        = "base"
@@ -34,6 +37,10 @@ const (
 	WorkspaceRoot = "/workspace"
 	HomeDir       = "/home/dev"
 	ToolsDir      = "/opt/tools"
+	// RunDir holds the socket between Habitat and the helper.
+	RunDir = "/run/habitat"
+	// HelperDir is where the helper program is mounted, read-only.
+	HelperDir = "/opt/habitat"
 )
 
 // Runtime is what the Environment Manager needs from the container runtime.
@@ -46,6 +53,13 @@ type Runtime interface {
 	RemoveContainer(ctx context.Context, id string, timeout time.Duration) error
 	ContainerState(ctx context.Context, id string) (runtime.ContainerState, error)
 	ContainersByLabel(ctx context.Context, labels map[string]string) ([]runtime.Container, error)
+}
+
+// Helper is how the Environment Manager reaches the helper in a container,
+// through the socket at the given path.
+type Helper interface {
+	Info(ctx context.Context, socket string) (helper.Info, error)
+	Exec(ctx context.Context, socket string, req helper.ExecRequest) (helper.ExecResult, error)
 }
 
 // Config is the Manager's configuration.
@@ -61,7 +75,16 @@ type Config struct {
 	// It is asked when a container is first needed, not at startup, because
 	// Docker may not be reachable yet.
 	Self func(ctx context.Context) (runtime.Self, error)
+	// HelperBuild is the directory under helper/ in the data volume that holds
+	// the helper program new containers are started with.
+	HelperBuild string
+	// HelperWait is how long a new container's helper gets to answer.
+	// 0 means DefaultHelperWait.
+	HelperWait time.Duration
 }
+
+// DefaultHelperWait is how long a new container's helper gets to answer.
+const DefaultHelperWait = 20 * time.Second
 
 // operationTimeout bounds one lifecycle operation. Operations are detached
 // from the request that started them, so a client that gives up does not leave
@@ -73,6 +96,7 @@ type Manager struct {
 	cfg Config
 	st  *store.Store
 	rt  Runtime
+	hp  Helper
 	log *slog.Logger
 
 	mu    sync.Mutex
@@ -81,8 +105,8 @@ type Manager struct {
 }
 
 // NewManager returns a Manager.
-func NewManager(cfg Config, st *store.Store, rt Runtime, log *slog.Logger) *Manager {
-	return &Manager{cfg: cfg, st: st, rt: rt, log: log, locks: map[string]*sync.Mutex{}}
+func NewManager(cfg Config, st *store.Store, rt Runtime, hp Helper, log *slog.Logger) *Manager {
+	return &Manager{cfg: cfg, st: st, rt: rt, hp: hp, log: log, locks: map[string]*sync.Mutex{}}
 }
 
 // --- public operations -------------------------------------------------
@@ -209,6 +233,45 @@ func (m *Manager) stop(ctx context.Context, e *store.Environment) error {
 	})
 }
 
+// Exec runs one command in a running Environment, as the Environment's user
+// and in its workspace, and returns what it printed. It ends when the caller
+// goes away.
+func (m *Manager) Exec(ctx context.Context, name string, req api.ExecRequest) (api.ExecResult, error) {
+	var none api.ExecResult
+	if len(req.Argv) == 0 || req.Argv[0] == "" {
+		return none, fmt.Errorf("%w: no command given", api.ErrInvalid)
+	}
+	if req.TimeoutSeconds < 0 || req.TimeoutSeconds > helper.MaxExecTimeout {
+		return none, fmt.Errorf("%w: the timeout must be between 0 and %d seconds", api.ErrInvalid, helper.MaxExecTimeout)
+	}
+	e, err := m.byName(ctx, name)
+	if err != nil {
+		return none, err
+	}
+	// The Environment's lock is not held: a long command must not block a
+	// stop, which simply ends it.
+	if m.observe(ctx, &e).Phase != PhaseRunning {
+		return none, fmt.Errorf("%w: environment %q is not running (%s). Start it with: habitat env start %s", api.ErrConflict, name, e.Phase, name)
+	}
+	res, err := m.hp.Exec(ctx, m.socket(e.ID), helper.ExecRequest{Argv: req.Argv, TimeoutSeconds: req.TimeoutSeconds})
+	switch {
+	case errors.Is(err, helper.ErrRefused):
+		return none, fmt.Errorf("%w: %v", api.ErrInvalid, err)
+	case errors.Is(err, helper.ErrUnreachable):
+		return none, fmt.Errorf("%w: the helper in environment %q does not answer. Rebuild it with: habitat env rebuild %s (%v)", api.ErrConflict, name, name, err)
+	case errors.Is(err, helper.ErrProtocol):
+		return none, fmt.Errorf("%w: %v", api.ErrConflict, err)
+	case err != nil:
+		return none, err
+	}
+	// Field by field: the reply comes from inside the Environment.
+	return api.ExecResult{
+		ExitCode: res.ExitCode, Signal: res.Signal, TimedOut: res.TimedOut,
+		Stdout: res.Stdout, Stderr: res.Stderr,
+		StdoutTruncated: res.StdoutTruncated, StderrTruncated: res.StderrTruncated,
+	}, nil
+}
+
 // Delete removes the Environment's container, its record and all of its data.
 func (m *Manager) Delete(ctx context.Context, name string) error {
 	_, err := m.operate(ctx, name, func(ctx context.Context, e *store.Environment) error {
@@ -236,15 +299,27 @@ func (m *Manager) Reconcile(ctx context.Context) {
 				return m.delete(ctx, e)
 			case e.DesiredState == DesiredRunning:
 				if e.Phase == PhaseRunning && m.running(ctx, e) {
+					// A container from before Habitat had a helper has no
+					// sessions to lose and cannot be used as it is.
+					if c, ok := m.runningContainer(ctx, e); ok && c.Labels[LabelHelper] == "" {
+						m.log.Info("replacing a container that has no helper", "environment", e.Name)
+						return m.provision(ctx, e)
+					}
 					return nil
 				}
 				// A container that was started but never recorded, because
-				// Habitat stopped at that moment, is taken over as it is.
+				// Habitat stopped at that moment, is taken over if it passes
+				// the same check a new container has to pass. Otherwise it
+				// is replaced below.
 				if e.Phase == PhaseProvisioning {
-					if id := m.runningContainer(ctx, e); id != "" {
-						return m.save(ctx, e, func(e *store.Environment) {
-							e.Phase, e.LastError, e.ContainerID = PhaseRunning, "", id
-						})
+					if c, ok := m.runningContainer(ctx, e); ok && c.Labels[LabelHelper] != "" {
+						err := m.waitForHelper(ctx, e, c.ID)
+						if err == nil {
+							return m.save(ctx, e, func(e *store.Environment) {
+								e.Phase, e.LastError, e.ContainerID = PhaseRunning, "", c.ID
+							})
+						}
+						m.log.Info("not taking over a container left by an interrupted start", "environment", e.Name, "reason", err)
 					}
 				}
 				if err := m.settle(ctx, e); err != nil {
@@ -262,6 +337,27 @@ func (m *Manager) Reconcile(ctx context.Context) {
 			m.log.Error("reconcile", "environment", row.Name, "error", err)
 		}
 	}
+	if err := m.pruneHelpers(ctx); err != nil {
+		m.log.Error("remove unused helper builds", "error", err)
+	}
+}
+
+// pruneHelpers removes helper builds that no container was started with.
+// If the containers cannot be listed, nothing is removed.
+func (m *Manager) pruneHelpers(ctx context.Context) error {
+	self, err := m.selfInfo(ctx)
+	if err != nil {
+		return err
+	}
+	cs, err := m.rt.ContainersByLabel(ctx, map[string]string{LabelRole: RoleEnvironment, LabelInstance: self.Name})
+	if err != nil {
+		return err
+	}
+	keep := map[string]bool{m.cfg.HelperBuild: true}
+	for _, c := range cs {
+		keep[c.Labels[LabelHelper]] = true
+	}
+	return helper.Prune(m.cfg.DataRoot, keep)
 }
 
 // --- internals ---------------------------------------------------------
@@ -422,7 +518,10 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 	if labels[LabelRole] != RoleBase {
 		return none, fmt.Errorf("image %q is not built on the Habitat base image", image)
 	}
-	for _, d := range []string{"workspace", "home", "tools"} {
+	if !helper.Installed(m.cfg.DataRoot, m.cfg.HelperBuild) {
+		return none, errors.New("the helper program is missing from the data volume. Restart Habitat to install it again")
+	}
+	for _, d := range []string{"workspace", "home", "tools", "run"} {
 		if fi, err := os.Lstat(filepath.Join(m.dir(e.ID), d)); err != nil || !fi.IsDir() {
 			return none, fmt.Errorf("the environment's %s directory is missing from the data volume", d)
 		}
@@ -437,8 +536,14 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 		Name:     self.Name + "-env-" + e.Name,
 		Hostname: e.Name,
 		Image:    image,
-		// A placeholder main process until the helper exists (milestone 1a.4).
-		Command:    []string{"sleep", "infinity"},
+		// The helper is the main process. It runs as the Environment's user,
+		// set here by number so that it does not depend on the image.
+		// It is the entrypoint, not the command: an image built on the base
+		// image may define an entrypoint of its own, and the helper must be
+		// the main process whatever the image says.
+		Entrypoint: []string{path.Join(HelperDir, helper.BinaryName), "serve", "--socket", path.Join(RunDir, helper.SocketName)},
+		User:       fmt.Sprintf("%d:%d", m.cfg.UID, m.cfg.GID),
+		// An init process as PID 1 reaps what sessions leave behind.
 		Init:       true,
 		WorkingDir: workspace,
 		Env:        map[string]string{"HABITAT_ENVIRONMENT": e.Name},
@@ -447,6 +552,7 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 			LabelInstance: self.Name,
 			LabelEnvID:    e.ID,
 			LabelEnvName:  e.Name,
+			LabelHelper:   m.cfg.HelperBuild,
 		},
 		Mounts: []runtime.Mount{
 			{Volume: self.DataVolume, Subpath: sub("workspace"), Target: workspace, NoCopy: true},
@@ -454,6 +560,8 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 			// Environment the image's shell startup files.
 			{Volume: self.DataVolume, Subpath: sub("home"), Target: HomeDir},
 			{Volume: self.DataVolume, Subpath: sub("tools"), Target: ToolsDir, NoCopy: true},
+			{Volume: self.DataVolume, Subpath: sub("run"), Target: RunDir, NoCopy: true},
+			{Volume: self.DataVolume, Subpath: path.Join(helper.StoreDir, m.cfg.HelperBuild), Target: HelperDir, ReadOnly: true, NoCopy: true},
 		},
 		Network: network,
 		CPUs:    mf.Resources.CPUs,
@@ -462,10 +570,13 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 }
 
 // startContainer removes whatever containers the Environment still has,
-// creates the new one and starts it. The returned ID may be set even when an
-// error is returned.
+// creates the new one, starts it and waits for its helper to answer. The
+// returned ID may be set even when an error is returned.
 func (m *Manager) startContainer(ctx context.Context, e *store.Environment, spec runtime.ContainerSpec) (string, error) {
 	if err := m.removeContainers(ctx, e); err != nil {
+		return "", err
+	}
+	if err := m.prepareRunDir(e.ID); err != nil {
 		return "", err
 	}
 	id, err := m.rt.CreateContainer(ctx, spec)
@@ -475,27 +586,88 @@ func (m *Manager) startContainer(ctx context.Context, e *store.Environment, spec
 	if err := m.rt.StartContainer(ctx, id); err != nil {
 		return id, err
 	}
-	st, err := m.rt.ContainerState(ctx, id)
-	if err != nil {
-		return id, err
-	}
-	if !st.Running {
-		return id, fmt.Errorf("container stopped right after starting: %s", describe(st))
-	}
-	return id, nil
+	return id, m.waitForHelper(ctx, e, id)
 }
 
-// runningContainer returns the ID of the Environment's container if exactly
-// one exists and it is running, and "" otherwise.
-func (m *Manager) runningContainer(ctx context.Context, e *store.Environment) string {
+// prepareRunDir gives the run directory to the Environment's user, who runs
+// the helper, and clears what an earlier container left in it. The directory
+// itself sits in one only Habitat can write to, so it cannot have been
+// swapped for something else.
+func (m *Manager) prepareRunDir(id string) error {
+	dir := filepath.Join(m.dir(id), "run")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, en := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, en.Name())); err != nil {
+			return err
+		}
+	}
+	if err := os.Lchown(dir, m.cfg.UID, m.cfg.GID); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+// waitForHelper returns once the helper in the container answers as the
+// expected user, and with an error if the container stops or the helper stays
+// silent.
+func (m *Manager) waitForHelper(ctx context.Context, e *store.Environment, id string) error {
+	wait := m.cfg.HelperWait
+	if wait == 0 {
+		wait = DefaultHelperWait
+	}
+	deadline := time.Now().Add(wait)
+	var last error
+	for {
+		st, err := m.rt.ContainerState(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !st.Running {
+			return fmt.Errorf("container stopped right after starting: %s", describe(st))
+		}
+		try, cancel := context.WithTimeout(ctx, 2*time.Second)
+		info, err := m.hp.Info(try, m.socket(e.ID))
+		cancel()
+		if err == nil {
+			if info.UID != m.cfg.UID {
+				return fmt.Errorf("the helper runs as user %d, expected %d", info.UID, m.cfg.UID)
+			}
+			if _, err := helper.Common(helper.Protocols, info.Protocols, info.Version); err != nil {
+				return err
+			}
+			return nil
+		}
+		last = err
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the helper did not answer within %s: %v", wait, last)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// socket is the path of the Environment's helper socket as Habitat sees it.
+func (m *Manager) socket(id string) string {
+	return filepath.Join(m.dir(id), "run", helper.SocketName)
+}
+
+// runningContainer returns the Environment's container if exactly one exists
+// and it is running.
+func (m *Manager) runningContainer(ctx context.Context, e *store.Environment) (runtime.Container, bool) {
 	cs, err := m.rt.ContainersByLabel(ctx, map[string]string{LabelRole: RoleEnvironment, LabelEnvID: e.ID})
 	if err != nil || len(cs) != 1 {
-		return ""
+		return runtime.Container{}, false
 	}
 	if st, err := m.rt.ContainerState(ctx, cs[0].ID); err != nil || !st.Running {
-		return ""
+		return runtime.Container{}, false
 	}
-	return cs[0].ID
+	return cs[0], true
 }
 
 // manifest reads the Environment's manifest from the data volume. The file is
@@ -645,10 +817,12 @@ func (m *Manager) createDirs(id string, manifest []byte) error {
 			return err
 		}
 	}
-	for _, d := range []string{"run", "volumes"} {
-		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
-			return err
-		}
+	// run is handed to the Environment's user each time a container starts.
+	if err := os.Mkdir(filepath.Join(dir, "run"), 0o700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(filepath.Join(dir, "volumes"), 0o755); err != nil {
+		return err
 	}
 	return os.WriteFile(filepath.Join(dir, "manifest.yaml"), manifest, 0o644)
 }

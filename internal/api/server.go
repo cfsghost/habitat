@@ -34,6 +34,7 @@ type Environments interface {
 	Stop(ctx context.Context, name string) (Environment, error)
 	Rebuild(ctx context.Context, name string) (Environment, error)
 	Delete(ctx context.Context, name string) error
+	Exec(ctx context.Context, name string, req ExecRequest) (ExecResult, error)
 }
 
 // Server serves the Habitat API.
@@ -52,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/environments", s.handleEnvCreate)
 	mux.HandleFunc("GET /v1/environments/{name}", s.handleEnvGet)
 	mux.HandleFunc("DELETE /v1/environments/{name}", s.handleEnvDelete)
+	mux.HandleFunc("POST /v1/environments/{name}/exec", s.handleEnvExec)
 	mux.HandleFunc("POST /v1/environments/{name}/{action}", s.handleEnvAction)
 	return mux
 }
@@ -121,6 +123,20 @@ func (s *Server) handleEnvAction(w http.ResponseWriter, r *http.Request) {
 }
 
 // statusOf maps an error to an HTTP status.
+func (s *Server) handleEnvExec(w http.ResponseWriter, r *http.Request) {
+	var req ExecRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
+		return
+	}
+	res, err := s.Environments.Exec(r.Context(), r.PathValue("name"), req)
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func statusOf(err error) int {
 	switch {
 	case errors.Is(err, ErrNotFound):

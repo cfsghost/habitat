@@ -20,6 +20,7 @@ step() { echo "--- $*"; }
 
 if docker container inspect "$RUN" >/dev/null 2>&1 || docker volume inspect "$RUN-data" >/dev/null 2>&1 \
    || docker network inspect "$RUN" >/dev/null 2>&1 \
+   || docker image inspect "$RUN-entry" >/dev/null 2>&1 \
    || [ -n "$(docker ps -aq --filter "label=io.habitat.instance=$RUN")" ]; then
   fail "something named $RUN already exists; nothing was changed. Run the test again"
 fi
@@ -31,6 +32,7 @@ cleanup() {
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
   docker rm -f "$RUN" >/dev/null 2>&1 || true
+  docker rmi "$RUN-entry" >/dev/null 2>&1 || true
   docker volume rm "$RUN-data" >/dev/null 2>&1 || true
   docker network rm "$RUN" >/dev/null 2>&1 || true
 }
@@ -73,6 +75,61 @@ fi
   || fail "not on the Habitat network"
 inside sh /usr/local/share/habitat/smoke-test.sh >/dev/null || fail "base image smoke test fails inside an environment"
 
+step "the helper is the main process and runs commands for Habitat"
+case "$(docker inspect -f '{{json .Config.Entrypoint}}' "$ENV")" in
+  '["/opt/habitat/helper","serve",'*) ;;
+  *) fail "the helper is not the container's entrypoint";;
+esac
+[ "$(docker inspect -f '{{.Config.User}}' "$ENV")" = 1000:1000 ] || fail "the container's user is not set by number"
+[ "$($H env exec web -- id -un)" = dev ] || fail "commands do not run as the standard user"
+[ "$($H env exec web -- pwd)" = /workspace/web ] || fail "commands do not run in the workspace"
+[ "$($H env exec web -- sh -c 'echo $HOME $HOSTNAME; cat /proc/$PPID/comm')" = "/home/dev web
+helper" ] || fail "commands are not started by the helper with the environment's settings"
+[ "$($H env exec web -- sh -c 'echo out; echo err >&2' 2>/dev/null)" = out ] || fail "standard output and error are mixed"
+[ "$($H env exec web -- sh -c 'echo out; echo err >&2' 2>&1 >/dev/null)" = err ] || fail "standard error is lost"
+set +e; $H env exec web -- sh -c 'exit 7'; code=$?; set -e
+[ "$code" = 7 ] || fail "exit code 7 arrived as $code"
+[ "$($H env exec web -- sh -c 'setsid sleep 300 & echo detached')" = detached ] || fail "a command with a detached child gave no output"
+if inside pgrep -x sleep >/dev/null; then fail "a detached process outlived its command"; fi
+set +e; out=$($H env exec web --timeout 1 -- sh -c 'echo before; setsid sleep 300 & sleep 60' 2>&1); code=$?; set -e
+[ "$code" = 124 ] || fail "a command past its timeout exited with $code"
+# The two streams reach this shell separately, so their order is not fixed.
+case "$out" in *before*) ;; *) fail "output written before the timeout was lost: $out";; esac
+case "$out" in *"ended after 1 seconds"*) ;; *) fail "timeout output: $out";; esac
+if inside pgrep -x sleep >/dev/null; then fail "a command past its timeout, or something it started, is still running"; fi
+expect_fail "executable file not found" $H env exec web -- habitat-no-such-program
+expect_fail "no environment named" $H env exec nope -- true
+expect_fail "missing command" $H env exec web
+[ "$(inside stat -c '%U %a' /run/habitat/helper.sock)" = "dev 600" ] || fail "the helper socket is open to others"
+if inside sh -c 'echo x >> /opt/habitat/helper' 2>/dev/null; then fail "the helper program can be changed from inside"; fi
+
+step "a socket swapped from inside the environment is not followed"
+# The name flips between the helper's real socket and a link to the path of
+# Habitat's own API socket, as fast as a shell can, while commands are sent.
+# Each must either run in the environment or fail because the helper does not
+# answer. Any other outcome means the link was followed.
+docker exec -d "$ENV" sh -c '
+  cd /run/habitat && mv helper.sock real.sock
+  while [ -e real.sock ]; do
+    ln -s /run/habitat/habitatd.sock t1 && mv -T t1 helper.sock
+    ln real.sock t2 && mv -T t2 helper.sock
+  done'
+i=0; ran=0; refused=0
+while [ $i -lt 40 ]; do
+  i=$((i+1))
+  if out=$($H env exec web -- echo reached-web 2>&1); then
+    [ "$out" = reached-web ] || fail "unexpected output while the socket was being swapped: $out"
+    ran=$((ran+1))
+  else
+    case "$out" in *"does not answer"*) refused=$((refused+1));; *) fail "a swapped socket was followed: $out";; esac
+  fi
+done
+echo "    $ran commands ran, $refused were refused"
+inside sh -c 'rm /run/habitat/real.sock; sleep 0.3; rm -f /run/habitat/helper.sock /run/habitat/t1 /run/habitat/t2; ln -s /run/habitat/habitatd.sock /run/habitat/helper.sock'
+expect_fail "does not answer" $H env exec web -- true
+$H env rebuild web >/dev/null
+[ "$($H env exec web -- echo back)" = back ] || fail "a rebuild did not bring the helper back"
+
 step "workspace, HOME and tools survive a rebuild"
 inside sh -c 'echo w > /workspace/web/file; echo h > ~/file; mkdir -p /opt/tools/bin; printf "#!/bin/sh\necho tool-ok\n" > /opt/tools/bin/mytool; chmod +x /opt/tools/bin/mytool; echo gone > /tmp/file'
 $H env rebuild web >/dev/null
@@ -109,16 +166,20 @@ step "a second environment cannot see the first one's files"
 $H env create other >/dev/null
 if docker exec "$OTHER" ls /workspace/web >/dev/null 2>&1; then fail "other sees web's workspace"; fi
 if docker exec "$OTHER" test -e /home/dev/file; then fail "other sees web's HOME"; fi
+[ "$($H env exec other -- hostname)" = other ] || fail "a command for other ran somewhere else"
+[ "$(docker exec "$OTHER" ls /run/habitat)" = helper.sock ] || fail "other's run directory holds more than its own socket"
 docker exec "$OTHER" getent hosts web >/dev/null || fail "environments cannot reach each other by name"
 
 step "restarting Habitat keeps running containers"
 $H up --recreate >/dev/null
 [ "$(docker inspect -f '{{.Id}}' "$ENV")" = "$second" ] || fail "restarting Habitat replaced the container"
 expect_phase web Running
+[ "$($H env exec web -- cat /workspace/web/file)" = w ] || fail "the helper cannot be reached after Habitat restarted"
 
 step "a container that dies is reported, and start brings it back"
 docker kill "$ENV" >/dev/null
 expect_phase web Failed
+expect_fail "not running" $H env exec web -- true
 $H env start web >/dev/null
 expect_phase web Running
 [ "$(inside cat /workspace/web/file)" = w ] || fail "workspace lost after a crash"
@@ -134,12 +195,22 @@ step "stop and start"
 $H env stop web >/dev/null
 expect_phase web Stopped
 if docker inspect "$ENV" >/dev/null 2>&1; then fail "stop left the container"; fi
+expect_fail "env start web" $H env exec web -- true
 $H up --recreate >/dev/null
 sleep 2
 expect_phase web Stopped
 if docker inspect "$ENV" >/dev/null 2>&1; then fail "a stopped environment was started by a restart of Habitat"; fi
 $H env start web >/dev/null
 [ "$(inside cat /workspace/web/file)" = w ] || fail "workspace lost after stop and start"
+
+step "an image with its own entrypoint still runs the helper"
+printf 'FROM habitat-base:dev\nENTRYPOINT ["/bin/sh", "-c", "echo custom entrypoint; exit 3"]\nCMD ["custom-command"]\n' \
+  | docker build -q -t "$RUN-entry" - >/dev/null
+$H env create entry --image "$RUN-entry" >/dev/null
+expect_phase entry Running
+[ "$($H env exec entry -- sh -c 'cat /proc/$PPID/comm')" = helper ] || fail "the helper is not running in an image with its own entrypoint"
+[ "$(docker inspect -f '{{json .Config.Cmd}}' "$RUN-env-entry")" = '[]' ] || fail "the image's command is passed to the helper"
+$H env delete entry --yes >/dev/null
 
 step "create from a manifest file"
 m=$(mktemp)

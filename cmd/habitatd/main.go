@@ -16,6 +16,7 @@ import (
 
 	"github.com/cfsghost/habitat/internal/api"
 	"github.com/cfsghost/habitat/internal/environment"
+	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
 	"github.com/cfsghost/habitat/internal/version"
@@ -82,7 +83,12 @@ func serve() error {
 		log.Error("docker not reachable", "error", d.Error)
 	}
 
-	log.Info("starting", "version", version.Version, "commit", version.Commit)
+	// Environment containers run the helper from the data volume.
+	helperBuild, err := helper.Install(dataRoot, env("HABITAT_HELPER", "/usr/local/lib/habitat/helper"))
+	if err != nil {
+		return err
+	}
+	log.Info("starting", "version", version.Version, "commit", version.Commit, "helper", helperBuild)
 	envs := environment.NewManager(environment.Config{
 		DataRoot:  dataRoot,
 		BaseImage: env("HABITAT_BASE_IMAGE", "habitat-base:dev"),
@@ -91,7 +97,8 @@ func serve() error {
 		Self: func(ctx context.Context) (runtime.Self, error) {
 			return docker.Self(ctx, dataRoot)
 		},
-	}, st, docker, log)
+		HelperBuild: helperBuild,
+	}, st, docker, helper.Sockets{}, log)
 	// Bring Environments back to their desired state without delaying the API.
 	go envs.Reconcile(ctx)
 
@@ -104,6 +111,10 @@ func ctl(args []string) error {
 		return fmt.Errorf("missing command. Available: env, version")
 	}
 	c := api.NewClient(env("HABITAT_SOCKET", api.DefaultSocket))
+	if args[0] == "env" && len(args) > 1 && args[1] == "exec" {
+		// The command's own timeout decides how long this takes.
+		return envExec(c, args[2:])
+	}
 	if args[0] == "env" {
 		// Lifecycle operations wait for containers to stop and start.
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)

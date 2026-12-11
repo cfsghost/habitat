@@ -27,6 +27,7 @@ bin/habitat env show web
 bin/habitat env stop web                 # removes the container; workspace, HOME and tools are kept
 bin/habitat env start web
 bin/habitat env rebuild web              # replace the container with a new one from the manifest
+bin/habitat env exec web -- git status   # run one command in the Environment and print its output
 bin/habitat env delete web --yes         # removes the container and all of the Environment's data
 ```
 

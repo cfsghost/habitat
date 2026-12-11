@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cfsghost/habitat/internal/api"
+	"github.com/cfsghost/habitat/internal/helper"
 	"github.com/cfsghost/habitat/internal/runtime"
 	"github.com/cfsghost/habitat/internal/store"
 )
@@ -143,7 +145,7 @@ next:
 				continue next
 			}
 		}
-		out = append(out, runtime.Container{ID: id, Name: c.spec.Name})
+		out = append(out, runtime.Container{ID: id, Name: c.spec.Name, Labels: c.spec.Labels})
 	}
 	return out, nil
 }
@@ -169,6 +171,7 @@ func (f *fakeRuntime) count() int {
 
 type fixture struct {
 	m    *Manager
+	hp   *fakeHelper
 	rt   *fakeRuntime
 	st   *store.Store
 	root string
@@ -183,19 +186,86 @@ func setup(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { st.Close() })
 	rt := newFake()
-	return &fixture{m: newManager(root, st, rt), rt: rt, st: st, root: root}
+	m, hp := newManagerWithHelper(root, st, rt)
+	return &fixture{m: m, hp: hp, rt: rt, st: st, root: root}
+}
+
+// fakeHelper answers for the helper of every container the fake runtime has
+// running, found through the run directory mounted into it.
+type fakeHelper struct {
+	rt     *fakeRuntime
+	root   string
+	silent bool            // no helper ever answers
+	dead   map[string]bool // containers whose helper does not answer
+	uid    int             // reported user; 0 means the expected one
+	protos []int
+	execs  []helper.ExecRequest
+	result helper.ExecResult
+	err    error
+}
+
+// alive reports whether a running container has this socket's directory mounted.
+func (h *fakeHelper) alive(socket string) bool {
+	rel, err := filepath.Rel(h.root, filepath.Dir(socket))
+	if err != nil {
+		return false
+	}
+	h.rt.mu.Lock()
+	defer h.rt.mu.Unlock()
+	for id, c := range h.rt.containers {
+		for _, m := range c.spec.Mounts {
+			if !h.dead[id] && c.running && m.Target == RunDir && m.Subpath == filepath.ToSlash(rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *fakeHelper) Info(_ context.Context, socket string) (helper.Info, error) {
+	if h.silent || !h.alive(socket) {
+		return helper.Info{}, helper.ErrUnreachable
+	}
+	info := helper.Info{Version: "test", Protocols: helper.Protocols, UID: os.Getuid()}
+	if h.uid != 0 {
+		info.UID = h.uid
+	}
+	if h.protos != nil {
+		info.Protocols = h.protos
+	}
+	return info, nil
+}
+
+func (h *fakeHelper) Exec(_ context.Context, socket string, req helper.ExecRequest) (helper.ExecResult, error) {
+	if h.silent || !h.alive(socket) {
+		return helper.ExecResult{}, helper.ErrUnreachable
+	}
+	h.execs = append(h.execs, req)
+	return h.result, h.err
 }
 
 func newManager(root string, st *store.Store, rt Runtime) *Manager {
+	m, _ := newManagerWithHelper(root, st, rt)
+	return m
+}
+
+func newManagerWithHelper(root string, st *store.Store, rt Runtime) (*Manager, *fakeHelper) {
+	build, err := helper.Install(root, os.Args[0]) // any file will do as the program
+	if err != nil {
+		panic(err)
+	}
+	hp := &fakeHelper{rt: rt.(*fakeRuntime), root: root}
 	return NewManager(Config{
-		DataRoot:  root,
-		BaseImage: "base:test",
-		UID:       os.Getuid(),
-		GID:       os.Getgid(),
+		HelperBuild: build,
+		HelperWait:  300 * time.Millisecond,
+		DataRoot:    root,
+		BaseImage:   "base:test",
+		UID:         os.Getuid(),
+		GID:         os.Getgid(),
 		Self: func(context.Context) (runtime.Self, error) {
 			return runtime.Self{Name: "habitat", DataVolume: "habitat-data"}, nil
 		},
-	}, st, rt, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}, st, rt, hp, slog.New(slog.NewTextHandler(io.Discard, nil))), hp
 }
 
 var ctx = context.Background()
@@ -231,13 +301,16 @@ func TestCreateStartsContainer(t *testing.T) {
 		"/workspace/web": "environments/" + e.ID + "/workspace",
 		"/home/dev":      "environments/" + e.ID + "/home",
 		"/opt/tools":     "environments/" + e.ID + "/tools",
+		"/run/habitat":   "environments/" + e.ID + "/run",
+		"/opt/habitat":   "helper/" + fx.m.cfg.HelperBuild,
 	}
 	if len(s.Mounts) != len(want) {
 		t.Fatalf("mounts: %+v", s.Mounts)
 	}
 	for _, m := range s.Mounts {
 		// Only HOME may be filled from the image; see runtime.Mount.NoCopy.
-		if m.Volume != "habitat-data" || want[m.Target] != m.Subpath || m.ReadOnly || m.NoCopy == (m.Target == "/home/dev") {
+		// Only the helper program is read-only.
+		if m.Volume != "habitat-data" || want[m.Target] != m.Subpath || m.ReadOnly != (m.Target == "/opt/habitat") || m.NoCopy == (m.Target == "/home/dev") {
 			t.Errorf("unexpected mount: %+v", m)
 		}
 		// Every mounted directory must exist, or Docker refuses the mount.
@@ -808,5 +881,230 @@ func TestRebuildWithCPULimit(t *testing.T) {
 	}
 	if _, c := fx.rt.only(t); c.spec.CPUs != 1 {
 		t.Errorf("cpus = %v", c.spec.CPUs)
+	}
+}
+
+func TestContainerRunsTheHelper(t *testing.T) {
+	fx := setup(t)
+	e := fx.create(t, "name: web")
+	_, c := fx.rt.only(t)
+	sp := c.spec
+	if want := []string{"/opt/habitat/helper", "serve", "--socket", "/run/habitat/helper.sock"}; !slices.Equal(sp.Entrypoint, want) {
+		t.Errorf("entrypoint = %v", sp.Entrypoint)
+	}
+	// Nothing an image defines may come between Docker and the helper.
+	if len(sp.Command) != 0 {
+		t.Errorf("command = %v", sp.Command)
+	}
+	if want := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()); sp.User != want {
+		t.Errorf("user = %q, want %q", sp.User, want)
+	}
+	build := fx.m.cfg.HelperBuild
+	if sp.Labels[LabelHelper] != build {
+		t.Errorf("helper label = %q", sp.Labels[LabelHelper])
+	}
+	var run, prog *runtime.Mount
+	for i, m := range sp.Mounts {
+		switch m.Target {
+		case RunDir:
+			run = &sp.Mounts[i]
+		case HelperDir:
+			prog = &sp.Mounts[i]
+		}
+	}
+	if run == nil || run.Subpath != "environments/"+e.ID+"/run" || run.ReadOnly {
+		t.Errorf("run mount = %+v", run)
+	}
+	if prog == nil || prog.Subpath != "helper/"+build || !prog.ReadOnly {
+		t.Errorf("helper mount = %+v", prog)
+	}
+	// The run directory belongs to the Environment's user alone.
+	fi, err := os.Stat(filepath.Join(fx.root, "environments", e.ID, "run"))
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("run directory: %v, %v", fi.Mode(), err)
+	}
+}
+
+func TestStartFailsWithoutAWorkingHelper(t *testing.T) {
+	cases := map[string]struct {
+		arrange func(*fixture)
+		want    string
+	}{
+		"silent":         {func(fx *fixture) { fx.hp.silent = true }, "did not answer"},
+		"wrong user":     {func(fx *fixture) { fx.hp.uid = 4242 }, "runs as user 4242"},
+		"other protocol": {func(fx *fixture) { fx.hp.protos = []int{99} }, "Rebuild the environment"},
+		"container dies": {func(fx *fixture) { fx.rt.exitOnRun = true }, "stopped right after starting"},
+		"program missing": {func(fx *fixture) {
+			os.RemoveAll(filepath.Join(fx.root, "helper", fx.m.cfg.HelperBuild))
+		}, "helper program is missing"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			fx := setup(t)
+			c.arrange(fx)
+			e, err := fx.m.Create(ctx, []byte("name: web"))
+			if err != nil || e.Phase != PhaseFailed || !strings.Contains(e.LastError, c.want) {
+				t.Fatalf("want Failed mentioning %q, got %+v, %v", c.want, e, err)
+			}
+		})
+	}
+}
+
+// What an earlier container left in the run directory is gone before the next
+// one starts, whatever it is.
+func TestRunDirectoryIsClearedBeforeStart(t *testing.T) {
+	fx := setup(t)
+	e := fx.create(t, "name: web")
+	run := filepath.Join(fx.root, "environments", e.ID, "run")
+	outside := filepath.Join(fx.root, "outside")
+	os.WriteFile(outside, []byte("keep"), 0o644)
+	os.Symlink(outside, filepath.Join(run, helper.SocketName))
+	os.Mkdir(filepath.Join(run, "dir"), 0o755)
+	os.WriteFile(filepath.Join(run, "dir", "f"), nil, 0o644)
+	if _, err := fx.m.Rebuild(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(run); len(left) != 0 {
+		t.Errorf("left in the run directory: %v", left)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "keep" {
+		t.Error("a file outside the run directory was touched through a link")
+	}
+}
+
+func TestExec(t *testing.T) {
+	fx := setup(t)
+	fx.create(t, "name: web")
+	fx.hp.result = helper.ExecResult{ExitCode: 3, Stdout: []byte("out"), Stderr: []byte("err"), StderrTruncated: true}
+	res, err := fx.m.Exec(ctx, "web", api.ExecRequest{Argv: []string{"ls", "-l"}, TimeoutSeconds: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExitCode != 3 || string(res.Stdout) != "out" || string(res.Stderr) != "err" || !res.StderrTruncated || res.StdoutTruncated {
+		t.Errorf("result = %+v", res)
+	}
+	if len(fx.hp.execs) != 1 || !slices.Equal(fx.hp.execs[0].Argv, []string{"ls", "-l"}) || fx.hp.execs[0].TimeoutSeconds != 5 {
+		t.Errorf("sent = %+v", fx.hp.execs)
+	}
+
+	for name, c := range map[string]struct {
+		env  string
+		req  api.ExecRequest
+		want error
+	}{
+		"unknown environment": {"nope", api.ExecRequest{Argv: []string{"ls"}}, api.ErrNotFound},
+		"no command":          {"web", api.ExecRequest{}, api.ErrInvalid},
+		"empty command":       {"web", api.ExecRequest{Argv: []string{""}}, api.ErrInvalid},
+		"negative timeout":    {"web", api.ExecRequest{Argv: []string{"ls"}, TimeoutSeconds: -1}, api.ErrInvalid},
+		"huge timeout":        {"web", api.ExecRequest{Argv: []string{"ls"}, TimeoutSeconds: 1 << 30}, api.ErrInvalid},
+	} {
+		if _, err := fx.m.Exec(ctx, c.env, c.req); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+
+	fx.hp.err = fmt.Errorf("%w: exec: \"nope\": executable file not found", helper.ErrRefused)
+	if _, err := fx.m.Exec(ctx, "web", api.ExecRequest{Argv: []string{"nope"}}); !errors.Is(err, api.ErrInvalid) || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("refused: %v", err)
+	}
+	fx.hp.err = nil
+	fx.hp.silent = true
+	if _, err := fx.m.Exec(ctx, "web", api.ExecRequest{Argv: []string{"ls"}}); !errors.Is(err, api.ErrConflict) || !strings.Contains(err.Error(), "env rebuild web") {
+		t.Errorf("silent helper: %v", err)
+	}
+	fx.hp.silent = false
+
+	sent := len(fx.hp.execs)
+	if _, err := fx.m.Stop(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.m.Exec(ctx, "web", api.ExecRequest{Argv: []string{"ls"}}); !errors.Is(err, api.ErrConflict) || !strings.Contains(err.Error(), "not running") {
+		t.Errorf("stopped environment: %v", err)
+	}
+	if len(fx.hp.execs) != sent {
+		t.Error("a command was sent to a stopped environment")
+	}
+}
+
+func TestUnusedHelperBuildsAreRemoved(t *testing.T) {
+	fx := setup(t)
+	fx.create(t, "name: web")
+	store := filepath.Join(fx.root, "helper")
+	current := fx.m.cfg.HelperBuild
+	// A build an existing container was started with, and one nobody uses.
+	for _, id := range []string{"aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", ".tmp-123"} {
+		os.Mkdir(filepath.Join(store, id), 0o755)
+	}
+	_, c := fx.rt.only(t)
+	c.spec.Labels[LabelHelper] = "aaaaaaaaaaaaaaaa"
+	fx.m.Reconcile(ctx)
+	var got []string
+	entries, _ := os.ReadDir(store)
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	want := []string{"aaaaaaaaaaaaaaaa", current}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("helper builds = %v, want %v", got, want)
+	}
+
+	// If the containers cannot be listed, nothing is removed.
+	os.Mkdir(filepath.Join(store, "cccccccccccccccc"), 0o755)
+	fx.rt.failList = errors.New("docker is down")
+	fx.m.Reconcile(ctx)
+	if _, err := os.Stat(filepath.Join(store, "cccccccccccccccc")); err != nil {
+		t.Error("a build was removed without knowing which are in use")
+	}
+}
+
+// A container left by an interrupted start is taken over only if its helper
+// passes the check a new container has to pass.
+func TestReconcileChecksTheHelperBeforeTakingOver(t *testing.T) {
+	for name, arrange := range map[string]func(fx *fixture, id string){
+		"helper silent": func(fx *fixture, id string) { fx.hp.dead = map[string]bool{id: true} },
+		"no helper at all": func(fx *fixture, id string) {
+			delete(fx.rt.containers[id].spec.Labels, LabelHelper)
+			fx.hp.dead = map[string]bool{id: true}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := setup(t)
+			old := fx.create(t, "name: web")
+			row, _ := fx.st.EnvironmentByName(ctx, "web")
+			row.Phase, row.ContainerID = PhaseProvisioning, ""
+			fx.st.UpdateEnvironment(ctx, &row)
+			arrange(fx, old.ContainerID)
+
+			fx.m.Reconcile(ctx)
+			got, err := fx.m.Get(ctx, "web")
+			if err != nil || got.Phase != PhaseRunning || got.ContainerID == old.ContainerID {
+				t.Fatalf("the container was taken over unchecked: %+v, %v", got, err)
+			}
+			if id, c := fx.rt.only(t); id != got.ContainerID || !c.running {
+				t.Error("the replacement is not the only container")
+			}
+		})
+	}
+}
+
+// A container recorded as Running from before Habitat had a helper is
+// replaced when Habitat starts; one with a helper is left alone.
+func TestReconcileReplacesContainersWithoutAHelper(t *testing.T) {
+	fx := setup(t)
+	legacy := fx.create(t, "name: legacy")
+	current := fx.create(t, "name: current")
+	delete(fx.rt.containers[legacy.ContainerID].spec.Labels, LabelHelper)
+
+	fx.m.Reconcile(ctx)
+	got, err := fx.m.Get(ctx, "legacy")
+	if err != nil || got.Phase != PhaseRunning || got.ContainerID == legacy.ContainerID {
+		t.Errorf("legacy: %+v, %v", got, err)
+	}
+	if fx.rt.containers[got.ContainerID].spec.Labels[LabelHelper] == "" {
+		t.Error("legacy: the replacement has no helper either")
+	}
+	if got, _ := fx.m.Get(ctx, "current"); got.ContainerID != current.ContainerID {
+		t.Error("a container with a helper was replaced")
 	}
 }

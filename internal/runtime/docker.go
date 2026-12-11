@@ -126,6 +126,12 @@ func (d *Docker) CreateContainer(ctx context.Context, s ContainerSpec) (string, 
 			VolumeOptions: &mount.VolumeOptions{Subpath: m.Subpath, NoCopy: m.NoCopy},
 		})
 	}
+	// With an entrypoint of our own the image's CMD must not be appended to
+	// it. Docker keeps the image's CMD only when none is given at all.
+	cmd := s.Command
+	if len(s.Entrypoint) > 0 && cmd == nil {
+		cmd = []string{}
+	}
 	init := s.Init
 	host := &container.HostConfig{
 		Mounts:      mounts,
@@ -143,7 +149,9 @@ func (d *Docker) CreateContainer(ctx context.Context, s ContainerSpec) (string, 
 		Config: &container.Config{
 			Hostname:   s.Hostname,
 			Image:      s.Image,
-			Cmd:        s.Command,
+			Entrypoint: s.Entrypoint,
+			Cmd:        cmd,
+			User:       s.User,
 			WorkingDir: s.WorkingDir,
 			Env:        env,
 			Labels:     s.Labels,
@@ -216,7 +224,7 @@ func (d *Docker) ContainersByLabel(ctx context.Context, labels map[string]string
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
-		out = append(out, Container{ID: c.ID, Name: name})
+		out = append(out, Container{ID: c.ID, Name: name, Labels: c.Labels})
 	}
 	return out, nil
 }

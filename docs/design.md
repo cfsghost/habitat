@@ -374,7 +374,8 @@ habitat/                       # root of the Habitat data volume
 │   └── claude-code/           # shared Claude Code configuration directory, mounted
 │                              # read-write into every Environment (CLAUDE_CONFIG_DIR)
 ├── helper/
-│   └── <version>/             # in-Environment helper program, mounted read-only
+│   └── <build>/               # in-Environment helper program, mounted read-only;
+│                              # the directory is named after the program's content
 ├── environments/
 │   └── <environment-id>/
 │       ├── manifest.yaml
@@ -465,9 +466,14 @@ A session's terminal must be held by a long-lived program inside the container i
 
 - It is the container's main process and keeps the container on standby.
 - It starts Claude Code or a shell when Habitat asks, and holds each session's terminal so the user can reattach.
-- It talks to Habitat over a socket dedicated to that Environment.
-- Like the Claude Code executable, it is stored centrally by Habitat per version and mounted read-only.
-- The protocol between Habitat and the helper carries a version number. A running container keeps the helper version it was started with, so after Habitat is upgraded it must still be able to talk to the previous helper version and reattach to existing sessions.
+- It talks to Habitat over a socket dedicated to that Environment. The socket is a file in the Environment's `run/` directory, mounted at `/run/habitat` in the container and reached by Habitat through the data volume.
+- It runs as the Environment's ordinary user, set by number when the container is created, and refuses to run as root. There is no process with root rights in an Environment container. The helper can do nothing the agent in that container cannot do itself.
+- Like the Claude Code executable, it is stored centrally by Habitat and mounted read-only. Each build of the helper has its own directory, named after the program's content. Habitat copies its helper into the data volume when it starts, and removes builds that no container was started with.
+- The protocol between Habitat and the helper carries a version number. A running container keeps the helper it was started with, so after Habitat is upgraded it must still be able to talk to the previous helper version and reattach to existing sessions. The helper reports which versions it speaks, and Habitat uses the highest one both know.
+- The helper is set as the container's entrypoint, with no command, so an image's own `ENTRYPOINT` and `CMD` have no effect on what the main process is.
+- A container counts as started only once its helper answers. If it does not, the Environment is Failed with the reason. The same check applies when Habitat starts and finds a container whose start it never recorded: it is taken over only if its helper answers, and is replaced otherwise. A running container that was created without a helper is replaced when Habitat starts.
+- Besides sessions, Habitat can ask the helper to run one command to completion and return its output and exit code (`habitat env exec`). The command runs in the workspace and its output is limited in size. When the command finishes, passes its time limit, or its caller goes away, the processes it started are ended too. The helper finds them by a marker it puts in the command's process environment, so this also covers processes that moved to a session or process group of their own. It does not cover a process that deliberately replaces its whole environment; `env exec` is not a containment boundary, and stopping the Environment is what ends everything in it.
+- Because the helper runs as the Environment's user, a program in the container can stop it, or take its place on the socket. Habitat therefore treats everything that arrives over the socket as untrusted input: it opens the socket file without following a link, checks that it is a socket, and connects to that same opened file rather than to the name a second time, so the name cannot be redirected between the check and the connection; it limits the size of replies, and never acts on a reply beyond passing it to the user. Stopping the helper stops the container, which Habitat reports as Failed.
 
 The helper has no control of Docker, cannot access the Credential Store, and makes no decisions. Credentials from the Credential Store only pass through it on the way to a process when a session starts, and are not stored.
 

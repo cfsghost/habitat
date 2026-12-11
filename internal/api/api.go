@@ -53,6 +53,24 @@ type CreateEnvironment struct {
 	Manifest string `json:"manifest"`
 }
 
+// ExecRequest is the body of POST /v1/environments/{name}/exec: run one
+// command in the Environment, as its user, and wait for it to end.
+type ExecRequest struct {
+	Argv           []string `json:"argv"`
+	TimeoutSeconds int      `json:"timeoutSeconds,omitempty"`
+}
+
+// ExecResult is what the command left behind.
+type ExecResult struct {
+	ExitCode        int    `json:"exitCode"`
+	Signal          string `json:"signal,omitempty"`
+	TimedOut        bool   `json:"timedOut,omitempty"`
+	Stdout          []byte `json:"stdout,omitempty"`
+	Stderr          []byte `json:"stderr,omitempty"`
+	StdoutTruncated bool   `json:"stdoutTruncated,omitempty"`
+	StderrTruncated bool   `json:"stderrTruncated,omitempty"`
+}
+
 // Errors that decide the HTTP status of a failed request. Wrap them with %w.
 var (
 	ErrNotFound = errors.New("not found")
