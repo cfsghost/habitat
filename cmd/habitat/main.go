@@ -1,0 +1,332 @@
+// Command habitat is the host CLI. It is deliberately thin: it starts and stops
+// the Habitat container and forwards every other command into it through Docker.
+// It uses the docker command, so whoever can operate Docker can operate Habitat.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/cfsghost/habitat/internal/version"
+)
+
+type config struct {
+	image, container, volume, dockerSocket string
+}
+
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func loadConfig() config {
+	return config{
+		image:        env("HABITAT_IMAGE", "habitat:dev"),
+		container:    env("HABITAT_CONTAINER", "habitat"),
+		volume:       env("HABITAT_VOLUME", "habitat-data"),
+		dockerSocket: os.Getenv("HABITAT_DOCKER_SOCKET"),
+	}
+}
+
+const (
+	roleLabel         = "io.habitat.role"
+	roleValue         = "habitat"
+	defaultDockerSock = "/var/run/docker.sock"
+)
+
+// dockerSocketSource returns the path, as the Docker engine sees it, of the
+// engine's own socket. It is mounted into the Habitat container.
+//
+// On Linux the docker command and the engine share a filesystem, so the socket
+// the command is using (rootless Docker, a custom DOCKER_HOST) is the right
+// one. On macOS the engine runs in a virtual machine where the socket is at
+// the standard path, whatever path the command uses on the host.
+func dockerSocketSource(cfg config) (string, error) {
+	if cfg.dockerSocket != "" {
+		return cfg.dockerSocket, nil
+	}
+	if runtime.GOOS != "linux" {
+		return defaultDockerSock, nil
+	}
+	host, err := docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	if err != nil {
+		return "", err
+	}
+	path, ok := strings.CutPrefix(host, "unix://")
+	if !ok {
+		return "", fmt.Errorf("Docker is reached at %s, which is not a local socket. Set HABITAT_DOCKER_SOCKET to the engine's socket path on the Docker host", host)
+	}
+	return path, nil
+}
+
+const usageText = `usage: habitat <command>
+
+  up [--recreate]   start the Habitat container (create it if needed)
+  down              stop and remove the Habitat container (data is kept)
+  version           show the CLI and service versions
+
+Environment variables:
+  HABITAT_IMAGE          image of the Habitat container (default habitat:dev)
+  HABITAT_CONTAINER      name of the Habitat container (default habitat)
+  HABITAT_VOLUME         name of the data volume (default habitat-data)
+  HABITAT_DOCKER_SOCKET  path of the Docker engine's socket on the Docker host
+                         (default: taken from the docker command on Linux,
+                         /var/run/docker.sock elsewhere)
+
+Any other command is forwarded to the Habitat service.
+`
+
+func main() {
+	cfg := loadConfig()
+	args := os.Args[1:]
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		fmt.Print(usageText)
+		return
+	}
+	var err error
+	switch args[0] {
+	case "up":
+		_, err = up(cfg, len(args) > 1 && args[1] == "--recreate")
+		if err == nil {
+			fmt.Println("Habitat is running.")
+		}
+	case "down":
+		err = down(cfg)
+	default:
+		if args[0] == "version" {
+			fmt.Printf("Habitat CLI:     %s (commit %s)\n", version.Version, version.Commit)
+		}
+		var c container
+		if c, err = up(cfg, false); err == nil {
+			err = forward(c, args)
+		}
+	}
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) { // the forwarded command already printed its error
+			os.Exit(ee.ExitCode())
+		}
+		fmt.Fprintln(os.Stderr, "habitat:", err)
+		os.Exit(1)
+	}
+}
+
+// callTimeout bounds every single docker invocation, so a stuck Docker never
+// makes the CLI wait forever.
+const callTimeout = 60 * time.Second
+
+// docker runs the docker command and returns its trimmed standard output.
+func docker(args ...string) (string, error) {
+	return dockerCtx(context.Background(), args...)
+}
+
+// dockerCtx is docker with a caller-supplied deadline. The shorter of that
+// deadline and callTimeout applies.
+func dockerCtx(ctx context.Context, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return "", errors.New("the docker command was not found. Install Docker first")
+		}
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("docker %s: no answer from Docker in time", args[0])
+		}
+		return "", &dockerError{verb: args[0], msg: strings.TrimSpace(stderr.String()), code: cmd.ProcessState.ExitCode()}
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// dockerError is a failure reported by the docker command itself.
+type dockerError struct {
+	verb, msg string
+	code      int
+}
+
+func (e *dockerError) Error() string { return "docker " + e.verb + ": " + e.msg }
+
+func isNoSuchContainer(err error) bool {
+	var de *dockerError
+	return errors.As(err, &de) && strings.Contains(strings.ToLower(de.msg), "no such container")
+}
+
+// container is a container that has been verified to be Habitat's own.
+// Every later operation uses the full ID, never the name, so a container that
+// takes over the name in the meantime cannot be started or removed by mistake.
+type container struct {
+	id    string // full ID; "" when the container does not exist
+	state string // "running", "exited", ...
+}
+
+// find looks up the Habitat container by name. A container with that name
+// that Habitat did not create is an error.
+func find(ctx context.Context, cfg config) (container, error) {
+	id, err := dockerCtx(ctx, "container", "ls", "-a", "--no-trunc", "--filter", "name=^/?"+cfg.container+"$", "--format", "{{.ID}}")
+	if err != nil || id == "" {
+		return container{}, err
+	}
+	// Inspect by ID: status and label are read from the same container.
+	out, err := dockerCtx(ctx, "container", "inspect", "--format", "{{.State.Status}} {{index .Config.Labels \""+roleLabel+"\"}}", id)
+	if isNoSuchContainer(err) { // removed between the two calls
+		return container{}, nil
+	}
+	if err != nil {
+		return container{}, err
+	}
+	st, role, _ := strings.Cut(out, " ")
+	if role != roleValue {
+		return container{}, fmt.Errorf("a container named %q already exists and was not created by Habitat. Remove or rename it, or set HABITAT_CONTAINER to another name", cfg.container)
+	}
+	return container{id: id, state: st}, nil
+}
+
+// remove removes a verified container by ID. One that is already gone is fine.
+func remove(c container) error {
+	if _, err := docker("rm", "-f", c.id); err != nil && !isNoSuchContainer(err) {
+		return err
+	}
+	return nil
+}
+
+// readyTimeout bounds the whole wait for the service, however many probes it takes.
+const readyTimeout = 30 * time.Second
+
+// up makes sure the Habitat container is running and its service answers.
+// It returns the verified container.
+func up(cfg config, recreate bool) (container, error) {
+	ctx := context.Background()
+	c, err := find(ctx, cfg)
+	if err != nil {
+		return c, err
+	}
+	if c.id != "" && recreate {
+		if err := remove(c); err != nil {
+			return c, err
+		}
+		c = container{}
+	}
+	switch c.state {
+	case "running":
+	case "":
+		if _, err := docker("image", "inspect", "--format", "{{.Id}}", cfg.image); err != nil {
+			return c, fmt.Errorf("the image %s is not available. Build it with `make image`", cfg.image)
+		}
+		sock, err := dockerSocketSource(cfg)
+		if err != nil {
+			return c, err
+		}
+		// --mount, unlike -v, fails when the source does not exist instead of
+		// creating a directory there.
+		id, err := docker("run", "-d",
+			"--name", cfg.container,
+			"--restart", "unless-stopped",
+			"--label", roleLabel+"="+roleValue,
+			"--mount", "type=volume,src="+cfg.volume+",dst=/data",
+			"--mount", "type=bind,src="+sock+",dst=/var/run/docker.sock",
+			cfg.image)
+		switch {
+		case err == nil:
+			c = container{id: id, state: "running"}
+		case strings.Contains(err.Error(), "is already in use"):
+			// Another invocation created the container at the same moment.
+			// Docker reserves the name before the container can be listed, so
+			// look for it for a few seconds. find verifies it is ours.
+			deadline := time.Now().Add(5 * time.Second)
+			for c.id == "" {
+				if c, err = find(ctx, cfg); err != nil {
+					return c, err
+				}
+				if c.id == "" {
+					if time.Now().After(deadline) {
+						return c, fmt.Errorf("the name %q is taken, but no such container can be found", cfg.container)
+					}
+					time.Sleep(200 * time.Millisecond)
+				}
+			}
+		default:
+			return c, fmt.Errorf("%w\n(the Docker socket was taken from %s. Set HABITAT_DOCKER_SOCKET if that is wrong)", err, sock)
+		}
+	default:
+		if _, err := docker("start", c.id); err != nil {
+			return c, err
+		}
+	}
+	// The same check for a container that was already running: another
+	// invocation may have started it a moment ago.
+	return c, waitReady(c)
+}
+
+// waitReady waits until the service answers on its API. A socket file alone
+// proves nothing: one may be left over from before a restart. All probes
+// share one deadline.
+func waitReady(c container) error {
+	ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+	defer cancel()
+	last := "no answer yet"
+	for i := 0; ; i++ {
+		_, err := dockerCtx(ctx, "exec", c.id, "habitatd", "ctl", "ready")
+		if err == nil {
+			return nil
+		}
+		if isNoSuchContainer(err) {
+			return errors.New("the Habitat container was removed while it was starting")
+		}
+		var de *dockerError
+		if errors.As(err, &de) {
+			last = de.msg
+			if de.code == exitDockerUnreachable {
+				return fmt.Errorf("Habitat started but cannot reach Docker from its container: %s\nIf the Docker socket is not at the default path, set HABITAT_DOCKER_SOCKET and run `habitat up --recreate`", last)
+			}
+		}
+		if i > 5 {
+			st, serr := dockerCtx(ctx, "container", "inspect", "--format", "{{.State.Status}}", c.id)
+			if serr == nil && st != "running" && st != "restarting" {
+				logs, _ := dockerCtx(ctx, "logs", "--tail", "20", c.id)
+				return fmt.Errorf("the Habitat container stopped while starting:\n%s", logs)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("the Habitat service did not become ready within %s: %s", readyTimeout, last)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// exitDockerUnreachable is the exit code of `habitatd ctl ready` when the
+// service answers but cannot reach Docker. Keep in sync with cmd/habitatd.
+const exitDockerUnreachable = 3
+
+func down(cfg config) error {
+	c, err := find(context.Background(), cfg)
+	if err != nil || c.id == "" {
+		return err
+	}
+	return remove(c)
+}
+
+// forward runs a command in the Habitat container with the user's terminal attached.
+func forward(c container, args []string) error {
+	a := []string{"exec", "-i"}
+	if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		if fo, err := os.Stdout.Stat(); err == nil && fo.Mode()&os.ModeCharDevice != 0 {
+			a = append(a, "-t")
+		}
+	}
+	a = append(a, c.id, "habitatd", "ctl")
+	cmd := exec.Command("docker", append(a, args...)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}
