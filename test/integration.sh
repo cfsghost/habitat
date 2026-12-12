@@ -415,6 +415,7 @@ $H env exec web -- sh -c "echo web > $cfg/sessions/123.json"
 if $H env exec from-file -- test -e $cfg/sessions/123.json 2>/dev/null; then fail "the sessions folder is shared"; fi
 # Remote Control is on for every session, by Claude Code's own setting.
 $H env exec web -- cat $cfg/settings.json | grep -q '"remoteControlAtStartup": true' || fail "Remote Control is not on"
+$H env exec web -- cat $cfg/settings.json | grep -q '"tui": "fullscreen"' || fail "the fullscreen renderer is not chosen"
 # A session is given the shared directory and a name that starts with its
 # environment's, and its workspace is trusted before it starts.
 for e in web from-file; do

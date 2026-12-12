@@ -1,4 +1,8 @@
-# habitat
+<p align="center">
+  <img src="assets/logo.svg" alt="Habitat logo" width="128" height="128">
+</p>
+
+<h1 align="center">habitat</h1>
 
 Habitat gives each coding agent a container of its own to work in, and manages those containers for you. Every project gets an Environment: an isolated place with its own workspace, home directory and tools, where Claude Code runs and keeps running when you close your terminal. You sign in to Claude once, and every Environment uses that login.
 
@@ -148,6 +152,8 @@ While attached:
 | Ctrl-] twice | Send a Ctrl-] to the program |
 | Closing the terminal | The session keeps running |
 
+These keys are Habitat's own; hold Ctrl, press `]`, let go, then press `d`. They also work when the program in the session (Claude Code, for example) has asked the terminal to report keys in full. Pasted text never counts as these keys. When you leave, your terminal is put back the way it was before: the normal screen, the cursor, and the usual key and mouse behaviour. When you return, a full-screen program gets its screen back.
+
 Sessions survive a restart of the Habitat container. They end when their Environment stops or is rebuilt, and when the computer reboots.
 
 ## Claude Code
@@ -184,6 +190,7 @@ habitat session start web --claude --name review --detach
 - Claude Code starts in the Environment's workspace, at the version and with the settings of the Environment's manifest.
 - **The session's name** is the Environment's (`blog`), or `blog-build` for a session started with `--name build`. It is passed to Claude Code as `--name`, which is what the Claude app is expected to show. If you pass `-- --name mine` yourself, yours is used.
 - **Remote Control** is on by default, so a session can be continued from the Claude app on your phone. Habitat writes `remoteControlAtStartup: true` once, into Claude Code's shared `settings.json` when there is none, and never changes that file afterwards. To turn it off, change it there.
+- **Fullscreen rendering** is on by default too, written into that same first `settings.json` as `tui: "fullscreen"`, so Claude Code does not ask about it. To go back to the classic display, run `/tui default` in Claude Code; the choice is saved for every Environment.
 
 ## Sharing a folder of your computer
 

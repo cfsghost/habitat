@@ -24,7 +24,7 @@ func TestPrepare(t *testing.T) {
 	}
 	var s map[string]any
 	data, _ := os.ReadFile(filepath.Join(dir, settingsFile))
-	if json.Unmarshal(data, &s) != nil || s["remoteControlAtStartup"] != true {
+	if json.Unmarshal(data, &s) != nil || s["remoteControlAtStartup"] != true || s["tui"] != "fullscreen" || len(s) != 2 {
 		t.Fatalf("settings: %s", data)
 	}
 

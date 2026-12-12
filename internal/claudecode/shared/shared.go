@@ -45,9 +45,12 @@ const (
 	settingsFile = "settings.json"
 	stateFile    = ".claude.json"
 
-	// The setting that turns Remote Control on for every session. It is a
-	// user-level setting; Claude Code ignores it in a project's settings.
-	firstSettings = "{\n  \"remoteControlAtStartup\": true\n}\n"
+	// The settings Habitat starts with. remoteControlAtStartup turns Remote
+	// Control on for every session; it is a user-level setting, which Claude
+	// Code ignores in a project's settings. tui chooses the fullscreen
+	// renderer, so that Claude Code does not ask about it in some sessions
+	// and not in others.
+	firstSettings = "{\n  \"remoteControlAtStartup\": true,\n  \"tui\": \"fullscreen\"\n}\n"
 
 	maxState = 64 << 20
 )

@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/cfsghost/habitat/internal/stream"
+	"github.com/cfsghost/habitat/internal/termstate"
 )
 
 var (
@@ -52,10 +53,13 @@ type session struct {
 	sig  sync.Mutex
 	over bool
 
-	mu      sync.Mutex
-	info    Session
-	recent  []byte // the last output, at most ReplaySize
-	cut     bool   // output older than recent was dropped
+	mu     sync.Mutex
+	info   Session
+	recent []byte // the last output, at most ReplaySize
+	cut    bool   // output older than recent was dropped
+	// What the dropped output asked of a terminal: the alternate screen,
+	// how keys are reported. A terminal that attaches does not see it.
+	before  termstate.Tracker
 	clients map[*terminal]struct{}
 }
 
@@ -318,6 +322,7 @@ func (s *session) output(p []byte) {
 	s.mu.Lock()
 	s.recent = append(s.recent, chunk...)
 	if over := len(s.recent) - ReplaySize; over > 0 {
+		s.before.Write(s.recent[:over])
 		s.recent = append(s.recent[:0], s.recent[over:]...)
 		s.cut = true
 	}
@@ -357,9 +362,15 @@ func (s *session) replay() []byte {
 	// The cut may have fallen in the middle of a line or of a control
 	// sequence. Start at the next line instead.
 	if s.cut {
+		asked := s.before.Clone()
 		if i := bytes.IndexByte(out, '\n'); i >= 0 {
+			asked.Write(out[:i+1])
 			out = out[i+1:]
 		}
+		// The terminal is first put the way the program left it, or a
+		// program that draws on the whole screen would be shown on the
+		// wrong screen and get its keys in another form.
+		return append(asked.Enter(), out...)
 	}
 	return bytes.Clone(out)
 }

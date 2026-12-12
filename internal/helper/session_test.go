@@ -369,6 +369,39 @@ func TestOnlySoManySessions(t *testing.T) {
 }
 
 // Only the most recent output is kept, and the replay starts on a whole line.
+// A program that took the whole screen long ago still has it for a terminal
+// that attaches after that output was dropped.
+func TestReplayKeepsWhatTheProgramAskedOfTheTerminal(t *testing.T) {
+	c := NewClient(serve(t))
+	_, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"sh", "-c",
+		`printf '\033[?1049h\033[>1u\033[?2004h'; i=0; while [ $i -lt 40000 ]; do echo "line-$i-xxxxxxxxxxxxxxxx"; i=$((i+1)); done; echo last-line; sleep 300`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := attach(t, c, "1")
+	probe.waitFor("last-line")
+	probe.conn.Close()
+
+	conn, err := c.Attach(bg, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var text strings.Builder
+	ctx, cancel := context.WithTimeout(bg, 10*time.Second)
+	defer cancel()
+	for !strings.Contains(text.String(), "last-line") {
+		f, err := conn.Recv(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text.Write(f.Data)
+	}
+	if want := "\x1b[?1049h\x1b[>1u\x1b[?2004hline-"; !strings.HasPrefix(text.String(), want) {
+		t.Errorf("the replay starts with %q", text.String()[:min(60, text.Len())])
+	}
+}
+
 func TestReplayIsBounded(t *testing.T) {
 	c := NewClient(serve(t))
 	_, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"sh", "-c",
