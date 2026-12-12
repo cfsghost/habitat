@@ -144,11 +144,14 @@ func TestSessionEndTakesItsProcessesAlong(t *testing.T) {
 			}
 			time.Sleep(400 * time.Millisecond)
 			if last != "exit 0" {
-				if _, err := c.RemoveSession(bg, s.ID); err != nil {
-					t.Fatal(err)
+				// The answer comes once it has ended, and it is no longer
+				// listed after that.
+				if got, err := c.RemoveSession(bg, s.ID); err != nil || got.State != SessionEnded || got.Outcome != OutcomeStopped {
+					t.Fatalf("%+v, %v", got, err)
 				}
+			} else {
+				waitState(t, c, s.ID, SessionEnded)
 			}
-			waitState(t, c, s.ID, SessionEnded)
 			waitGone(t, "the detached process", readPID(t, pidFile))
 		})
 	}

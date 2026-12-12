@@ -145,8 +145,11 @@ func (ss *sessions) start(req SessionRequest) (Session, error) {
 	ss.next++
 	ss.all = append(ss.all, s)
 	ss.forget()
+	// Taken before run starts: a program that ends at once has run writing
+	// the same fields.
+	info := s.info
 	go s.run()
-	return s.info, nil
+	return info, nil
 }
 
 // forget drops the oldest ended sessions beyond KeptSessions. ss.mu is held.
@@ -199,25 +202,31 @@ func (ss *sessions) find(ref string) (*session, error) {
 	return named, nil
 }
 
-// remove ends a running session, or takes an ended one off the list.
+// remove ends a session if it runs and takes it off the list.
 func (ss *sessions) remove(ref string) (Session, error) {
 	s, err := ss.find(ref)
 	if err != nil {
 		return Session{}, err
 	}
-	if s.snapshot().State == SessionEnded {
-		ss.mu.Lock()
-		for i, x := range ss.all {
-			if x == s {
-				ss.all = append(ss.all[:i], ss.all[i+1:]...)
-				break
-			}
-		}
-		ss.mu.Unlock()
-		return s.snapshot(), nil
+	// Both steps are taken here, for the session found here. Whoever asks
+	// could not take the second one itself: by then this helper may be
+	// gone, and the same ID may be another session of the next one.
+	outcome := OutcomeRemoved
+	if s.snapshot().State != SessionEnded {
+		s.end()
+		outcome = OutcomeStopped
 	}
-	s.end()
-	return s.snapshot(), nil
+	ss.mu.Lock()
+	for i, x := range ss.all {
+		if x == s {
+			ss.all = append(ss.all[:i], ss.all[i+1:]...)
+			break
+		}
+	}
+	ss.mu.Unlock()
+	info := s.snapshot()
+	info.Outcome = outcome
+	return info, nil
 }
 
 // endAll ends every running session. It is for the helper's own shutdown.

@@ -138,8 +138,10 @@ func (m *Manager) sessionsOf(ctx context.Context, e store.Environment) ([]api.Se
 	return out, nil
 }
 
-// SessionRemove ends a running session, or forgets an ended one. session is
-// an ID or a name.
+// SessionRemove ends a session if it runs and takes it off the list. session
+// is an ID or a name. The helper does both in one request and says which it
+// was. Habitat does not follow up with a second request: the container may
+// have been replaced in between, and IDs start again at 1 in the new one.
 func (m *Manager) SessionRemove(ctx context.Context, name, session string) (api.Session, error) {
 	var none api.Session
 	socket, err := m.sessionSocket(ctx, name, session)
@@ -153,6 +155,9 @@ func (m *Manager) SessionRemove(ctx context.Context, name, session string) (api.
 	out, ok := sessionFromHelper(name, s)
 	if !ok {
 		return none, fmt.Errorf("the helper in environment %q gave an answer that cannot be used", name)
+	}
+	if s.Outcome == helper.OutcomeStopped || s.Outcome == helper.OutcomeRemoved {
+		out.Outcome = s.Outcome
 	}
 	return out, nil
 }

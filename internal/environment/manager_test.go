@@ -217,6 +217,9 @@ type fakeHelper struct {
 	started  []helper.SessionRequest
 	far      stream.Conn // the helper's end of the last attached stream
 
+	removals  int  // requests to remove a session
+	oldHelper bool // answers removals as a helper from before Outcome
+
 	// When set, a session start says so on entered and waits for release.
 	entered, release chan struct{}
 }
@@ -1191,7 +1194,15 @@ func (h *fakeHelper) RemoveSession(_ context.Context, socket, ref string) (helpe
 		return helper.Session{}, err
 	}
 	s := h.sessions[socket][i]
-	s.State, s.ExitCode, s.Signal, s.EndedAt = helper.SessionEnded, 129, "hangup", "2026-01-02T03:05:05Z"
+	h.removals++
+	s.Outcome = helper.OutcomeRemoved
+	if s.State == helper.SessionRunning {
+		s.State, s.ExitCode, s.Signal, s.EndedAt = helper.SessionEnded, 129, "hangup", "2026-01-02T03:05:05Z"
+		s.Outcome = helper.OutcomeStopped
+	}
+	if h.oldHelper {
+		s.Outcome = ""
+	}
 	h.sessions[socket] = append(h.sessions[socket][:i], h.sessions[socket][i+1:]...)
 	return s, nil
 }
@@ -1252,7 +1263,20 @@ func TestSessions(t *testing.T) {
 	conn.Close()
 
 	gone, err := fx.m.SessionRemove(ctx, "web", "1")
-	if err != nil || gone.State != helper.SessionEnded || gone.ExitCode != 129 || gone.Signal != "hangup" {
+	if err != nil || gone.State != helper.SessionEnded || gone.ExitCode != 129 || gone.Signal != "hangup" || gone.Outcome != "stopped" {
+		t.Errorf("%+v, %v", gone, err)
+	}
+	// The helper was asked once. A second request by ID could reach another
+	// session: the container may have been replaced, and IDs start again.
+	if fx.hp.removals != 1 {
+		t.Errorf("the helper was asked %d times", fx.hp.removals)
+	}
+	// What an older helper did is not known, and is not made up.
+	if _, err := fx.m.SessionStart(ctx, "web", api.SessionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	fx.hp.oldHelper = true
+	if gone, err := fx.m.SessionRemove(ctx, "web", "1"); err != nil || gone.Outcome != "" || fx.hp.removals != 2 {
 		t.Errorf("%+v, %v", gone, err)
 	}
 }

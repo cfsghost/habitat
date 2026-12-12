@@ -132,13 +132,24 @@ type Session struct {
 	EndedAt   string `json:"endedAt,omitempty"`
 	// Attached is how many terminals are connected right now.
 	Attached int `json:"attached"`
+	// Outcome is set in the answer to a removal, and says what that request
+	// did. A helper built before this field existed leaves it empty; such a
+	// helper ended a running session and kept it listed.
+	Outcome string `json:"outcome,omitempty"`
 }
+
+const (
+	// OutcomeStopped: the session ran, was ended, and is no longer listed.
+	OutcomeStopped = "stopped"
+	// OutcomeRemoved: the session had ended, and is no longer listed.
+	OutcomeRemoved = "removed"
+)
 
 // Sessions live in the helper's memory and end with the container.
 //
 // GET    /v1/sessions               every session, oldest first
 // POST   /v1/sessions               start one
-// DELETE /v1/sessions/{ref}         end a running one, or forget an ended one
+// DELETE /v1/sessions/{ref}         end it if it runs, and forget it
 // GET    /v1/sessions/{ref}/attach  WebSocket carrying stream frames
 //
 // {ref} is a session's ID or its name. When a session ends, the processes it

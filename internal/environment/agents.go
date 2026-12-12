@@ -74,9 +74,56 @@ func (m *Manager) agentCommand(ctx context.Context, e *store.Environment, req ap
 	if a.Model != "" {
 		argv = append(argv, "--model", a.Model)
 	}
-	argv = append(append(argv, a.Args...), req.Argv...)
+	rest := append(append([]string{}, a.Args...), req.Argv...)
+	if !namesSession(rest) {
+		argv = append(argv, "--name", displayName(e.Name, req.Name))
+	}
+	argv = append(argv, rest...)
 	m.trust(ctx, e)
 	return argv, shared.Env(), nil
+}
+
+// displayName is what a session is called in Claude Code's own lists, among
+// them the list of Remote Control sessions in the Claude app: the
+// Environment's name, and after it the session's when it has one. Without a
+// name Claude Code makes one up, and replaces it with words from the
+// conversation once there is one, so nothing would say which Environment a
+// session is in.
+func displayName(environment, session string) string {
+	if session == "" {
+		return environment
+	}
+	return environment + "-" + session
+}
+
+// namesSession reports whether the arguments already give the session a
+// name, which is then the user's choice and is left alone. --name and -n
+// take a name. --remote-control and --rc may be given without one, and then
+// name nothing. What follows a bare "--" is not options.
+func namesSession(args []string) bool {
+	for i, a := range args {
+		if a == "--" {
+			return false
+		}
+		next := ""
+		if i+1 < len(args) {
+			next = args[i+1]
+		}
+		for _, flag := range []string{"--name", "-n"} {
+			if a == flag || strings.HasPrefix(a, flag+"=") {
+				return true
+			}
+		}
+		for _, flag := range []string{"--remote-control", "--rc"} {
+			if strings.HasPrefix(a, flag+"=") && a != flag+"=" {
+				return true
+			}
+			if a == flag && next != "" && !strings.HasPrefix(next, "-") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // trust records, before Claude Code starts, that the Environment's workspace

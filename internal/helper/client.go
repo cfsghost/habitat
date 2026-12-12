@@ -78,7 +78,8 @@ func (c *Client) Sessions(ctx context.Context) ([]Session, error) {
 	return res, err
 }
 
-// RemoveSession ends a running session, or forgets an ended one.
+// RemoveSession ends a session if it runs and forgets it. The answer's
+// Outcome says which it was.
 func (c *Client) RemoveSession(ctx context.Context, ref string) (Session, error) {
 	var res Session
 	v, err := c.negotiate(ctx)

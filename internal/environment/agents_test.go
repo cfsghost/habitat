@@ -68,7 +68,7 @@ agents:
 		t.Fatalf("%+v, %v", s, err)
 	}
 	got := fx.hp.started[0]
-	if want := []string{"/opt/agents/claude-code/2.1.200/claude", "--continue"}; !reflect.DeepEqual(got.Argv, want) {
+	if want := []string{"/opt/agents/claude-code/2.1.200/claude", "--name", "plain", "--continue"}; !reflect.DeepEqual(got.Argv, want) {
 		t.Errorf("argv %q", got.Argv)
 	}
 	// The program never tries to replace itself, and uses the shared
@@ -121,7 +121,7 @@ agents:
 	if _, err := fx.m.SessionStart(ctx, "pinned", api.SessionRequest{Agent: AgentClaudeCode, Argv: []string{"--continue"}}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"/opt/agents/claude-code/2.1.100/claude", "--permission-mode", "acceptEdits", "--model", "opus", "--verbose", "--continue"}
+	want := []string{"/opt/agents/claude-code/2.1.100/claude", "--permission-mode", "acceptEdits", "--model", "opus", "--name", "pinned", "--verbose", "--continue"}
 	if got := fx.hp.started[1].Argv; !reflect.DeepEqual(got, want) {
 		t.Errorf("argv %q", got)
 	}
@@ -320,6 +320,28 @@ func TestTrustWaitsForAStartingSession(t *testing.T) {
 	for _, x := range fx.hp.execs[asked:] {
 		if len(x.Argv) > 2 && x.Argv[2] == "trust" {
 			t.Errorf("the state file was changed while Claude Code runs: %q", x.Argv)
+		}
+	}
+}
+
+// A session is called after its Environment, so that the Claude app shows
+// which one it is in. A name the user gives Claude Code is left alone.
+func TestAgentSessionName(t *testing.T) {
+	if got := displayName("blog", ""); got != "blog" {
+		t.Error(got)
+	}
+	if got := displayName("blog", "build"); got != "blog-build" {
+		t.Error(got)
+	}
+	for _, args := range [][]string{{"--name", "x"}, {"-n", "x"}, {"--verbose", "--name=x"}, {"--remote-control", "x"}, {"--rc", "x", "--", "--rc"}, {"--rc=x"}} {
+		if !namesSession(args) {
+			t.Errorf("%q", args)
+		}
+	}
+	for _, args := range [][]string{nil, {"--continue"}, {"--names"}, {"-p", "say --name"}, {"--rc"}, {"--remote-control", "--verbose"}, {"--rc="},
+		{"--rc", "--", "--name", "x"}, {"--", "--name", "x"}, {"--", "-n"}} {
+		if namesSession(args) {
+			t.Errorf("%q", args)
 		}
 	}
 }

@@ -37,9 +37,10 @@ Sessions (a shell, or a command, on a terminal of its own that keeps running whe
 bin/habitat session start web                      # a shell in the Environment, attached
 bin/habitat session start web --name build -- make watch
 bin/habitat session start web --detach             # start without attaching
-bin/habitat session list                           # all Environments, or: session list web
+bin/habitat session list                           # running sessions of all Environments, or: session list web
+bin/habitat session list --all                     # also those that ended, with how they ended
 bin/habitat session attach web 1                   # by ID or by name
-bin/habitat session stop web build
+bin/habitat session stop web build                 # ends it and takes it off the list
 ```
 
 While attached, Ctrl-] then `d` leaves the session running, and Ctrl-] twice sends a Ctrl-] to the program. Closing the terminal also leaves it running. Sessions survive restarts of the Habitat container and end when their Environment stops.
@@ -60,7 +61,7 @@ bin/habitat session start web --claude -- --continue
 
 A download is installed only if its release manifest is signed by Anthropic's release key and the executable has the size and checksum that manifest states.
 
-`agent login` runs Claude Code's own login in a short-lived container and connects your terminal to it. Habitat does not read or store the login. Every Environment uses it. Remote Control is on by default: Habitat writes `remoteControlAtStartup: true` once, into the shared `settings.json` when there is none, and does not change that file afterwards, so you can turn it off there. The names Claude Code makes up for Remote Control sessions are set to start with the Environment's name; a session you name yourself keeps the name you gave it. An Environment created before this needs `habitat env rebuild <name>` once. An Environment's manifest can pin the version and set how Claude Code is launched:
+`agent login` runs Claude Code's own login in a short-lived container and connects your terminal to it. Habitat does not read or store the login. Every Environment uses it. Remote Control is on by default: Habitat writes `remoteControlAtStartup: true` once, into the shared `settings.json` when there is none, and does not change that file afterwards, so you can turn it off there. Habitat names each Claude Code session after its Environment (`--name blog`, or `--name blog-build` for a session started with `--name build`), which is what the Claude app is expected to show. If you pass a name to Claude Code yourself (`-- --name mine`), yours is used. An Environment created before this needs `habitat env rebuild <name>` once. An Environment's manifest can pin the version and set how Claude Code is launched:
 
 ```yaml
 name: web

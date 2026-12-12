@@ -90,7 +90,8 @@ func (c *Client) StartSession(ctx context.Context, name string, req SessionReque
 	return v, c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/sessions", req, &v)
 }
 
-// RemoveSession ends a running session, or forgets an ended one.
+// RemoveSession ends a session if it runs and takes it off the list. The
+// answer's Outcome says which it was.
 func (c *Client) RemoveSession(ctx context.Context, name, session string) (Session, error) {
 	var v Session
 	return v, c.do(ctx, http.MethodDelete, "/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session), nil, &v)

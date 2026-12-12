@@ -97,7 +97,8 @@ const usageText = `usage: habitat <command>
   session start <environment> --claude [--name NAME] [--detach] [-- <arguments...>]
                           the same, running Claude Code at the version and
                           with the settings of the environment's manifest
-  session list [<environment>]
+  session list [--all] [<environment>]
+                          running sessions; with --all also those that ended
   session attach <environment> <session>
                           return to a session. Ctrl-] then d leaves it running
   session stop <environment> <session>

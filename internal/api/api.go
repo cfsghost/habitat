@@ -106,6 +106,12 @@ type Session struct {
 	EndedAt   string `json:"endedAt,omitempty"`
 	// Attached is how many terminals are connected right now.
 	Attached int `json:"attached"`
+	// Outcome is set in the answer to a removal: "stopped" when the session
+	// ran, was ended and is no longer listed, "removed" when it had ended
+	// and is no longer listed. It is empty when the Environment's helper is
+	// an older one that does not say; a session that ran is then ended but
+	// still listed.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // A session's terminal is reached with a WebSocket on

@@ -21,7 +21,7 @@ import (
 const sessionUsage = `usage:
   habitat session start <environment> [--name NAME] [--detach] [-- <command> [arguments...]]
   habitat session start <environment> --claude [--name NAME] [--detach] [-- <arguments for Claude Code...>]
-  habitat session list [<environment>]
+  habitat session list [--all] [<environment>]
   habitat session attach <environment> <session>
   habitat session stop <environment> <session>
 
@@ -75,6 +75,16 @@ func ctlSession(c *api.Client, args []string) error {
 		}
 		return attach(c, env, s.ID)
 	case "list", "ls":
+		// Sessions that have ended are a record of how they ended, for when
+		// one is missed. They are shown only when asked for.
+		all := false
+		for i := 0; i < len(args); i++ {
+			if args[i] == "--all" || args[i] == "-a" {
+				all = true
+				args = append(args[:i], args[i+1:]...)
+				i--
+			}
+		}
 		if len(args) > 1 {
 			return errors.New("expected at most one environment name\n" + sessionUsage)
 		}
@@ -86,9 +96,32 @@ func ctlSession(c *api.Client, args []string) error {
 		if err != nil {
 			return err
 		}
+		ended := 0
+		if !all {
+			running := list[:0]
+			for _, s := range list {
+				if s.State == helper.SessionEnded {
+					ended++
+					continue
+				}
+				running = append(running, s)
+			}
+			list = running
+		}
+		more := ""
+		if ended > 0 {
+			more = fmt.Sprintf("%d ended. To see how they ended: habitat session list --all", ended)
+		}
 		if len(list) == 0 {
+			if more != "" {
+				fmt.Println("No running sessions (" + more + ")")
+				return nil
+			}
 			fmt.Println("No sessions. Start one with: habitat session start <environment>")
 			return nil
+		}
+		if more != "" {
+			defer fmt.Println("(" + more + ")")
 		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(w, "ENVIRONMENT\tID\tNAME\tKIND\tSTATE\tATTACHED\tSTARTED\tCOMMAND")
@@ -113,11 +146,36 @@ func ctlSession(c *api.Client, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Session %s in %s: %s\n", s.ID, args[0], attachpkg.Ending(stream.Status{Ended: true, ExitCode: s.ExitCode, Signal: s.Signal}))
+		fmt.Println(stopMessage(args[0], args[1], s))
 		return nil
 	default:
 		return fmt.Errorf("unknown session command %q\n%s", cmd, sessionUsage)
 	}
+}
+
+// stopMessage says what `session stop` did, in a way that does not read as a
+// failure: stopping is what was asked for, so the signal that did it is not
+// news, and neither is the exit code of a session that ended well.
+//
+// Which of the two things the request did is what the helper answered. An
+// older helper does not say, and ends a running session without taking it
+// off the list; then the message says what is known and what to do.
+func stopMessage(environment, ref string, s api.Session) string {
+	switch s.Outcome {
+	case "stopped":
+		return fmt.Sprintf("Stopped session %s in %s.", s.ID, environment)
+	case "removed":
+		how := "it had ended normally"
+		switch {
+		case s.Signal != "":
+			how = "it had been stopped"
+		case s.ExitCode != 0:
+			how = fmt.Sprintf("it had ended with an error, exit code %d", s.ExitCode)
+		}
+		return fmt.Sprintf("Removed session %s from the list of %s (%s).", s.ID, environment, how)
+	}
+	return fmt.Sprintf("Session %s in %s is not running (%s). This environment was started by an older Habitat, which may keep the session listed. If it is, run the same command again: habitat session stop %s %s\nOnce the environment has been stopped and started again (habitat env stop %s, then habitat env start %s), one command does both.",
+		s.ID, environment, attachpkg.Ending(stream.Status{Ended: true, ExitCode: s.ExitCode, Signal: s.Signal}), environment, ref, environment, environment)
 }
 
 // The command line on the user's machine says, with these, that it speaks

@@ -170,8 +170,8 @@ func TestSessionOutlivesItsTerminals(t *testing.T) {
 	if st := third.waitExit(); !st.Ended || st.ExitCode != 3 || !strings.Contains(third.text.String(), "one-42") {
 		t.Errorf("exit = %+v, output %q", st, third.text.String())
 	}
-	if _, err := c.RemoveSession(bg, "1"); err != nil {
-		t.Fatal(err)
+	if got, err := c.RemoveSession(bg, "1"); err != nil || got.Outcome != OutcomeRemoved || got.ExitCode != 3 {
+		t.Fatalf("%+v, %v", got, err)
 	}
 	if all, _ := c.Sessions(bg); len(all) != 0 {
 		t.Errorf("still listed: %+v", all)
@@ -258,8 +258,16 @@ func TestRemoveEndsARunningSession(t *testing.T) {
 		scr := attach(t, c, id)
 		time.Sleep(200 * time.Millisecond)
 		got, err := c.RemoveSession(bg, id)
-		if err != nil || got.State != SessionEnded || got.Signal == "" {
+		if err != nil || got.State != SessionEnded || got.Signal == "" || got.Outcome != OutcomeStopped {
 			t.Errorf("%s: %+v, %v", script, got, err)
+		}
+		// The one request ended it and took it off the list: nobody has to
+		// ask again by an ID that may mean another session by then.
+		if all, _ := c.Sessions(bg); len(all) != 0 {
+			t.Errorf("%s: still listed: %+v", script, all)
+		}
+		if _, err := c.RemoveSession(bg, id); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: a second removal: %v", script, err)
 		}
 		if st := scr.waitExit(); !st.Ended || st.Signal == "" {
 			t.Errorf("%s: the terminal was told %+v", script, st)
@@ -321,17 +329,29 @@ func TestOnlySoManySessions(t *testing.T) {
 	if _, err := c.StartSession(bg, shell("")); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "most allowed") {
 		t.Errorf("%v", err)
 	}
-	// Ended sessions do not count, and only the newest of them stay listed.
+	// Stopped sessions are gone.
 	for i := 1; i <= MaxSessions; i++ {
 		if _, err := c.RemoveSession(bg, fmt.Sprint(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if all, _ := c.Sessions(bg); len(all) != 0 {
+		t.Fatalf("%d still listed", len(all))
+	}
+	// Sessions that ended by themselves do not count, and only the newest
+	// of them stay listed.
+	for i := 1; i <= KeptSessions+3; i++ {
+		s, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"true"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, c, s.ID, SessionEnded)
+	}
 	if _, err := c.StartSession(bg, shell("")); err != nil {
 		t.Fatal(err)
 	}
 	all, _ := c.Sessions(bg)
-	if len(all) != KeptSessions+1 || all[0].ID != fmt.Sprint(MaxSessions-KeptSessions+1) {
+	if len(all) != KeptSessions+1 || all[0].ID != fmt.Sprint(MaxSessions+3+1) {
 		t.Errorf("%d listed, the oldest is %s", len(all), all[0].ID)
 	}
 }

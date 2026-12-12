@@ -46,7 +46,7 @@ type Environments interface {
 	// one when name is empty.
 	Sessions(ctx context.Context, name string) ([]Session, error)
 	SessionStart(ctx context.Context, name string, req SessionRequest) (Session, error)
-	// SessionRemove ends a running session, or forgets an ended one.
+	// SessionRemove ends a session if it runs and takes it off the list.
 	SessionRemove(ctx context.Context, name, session string) (Session, error)
 	// SessionAttach connects to a session's terminal. ctx bounds only the
 	// connecting.

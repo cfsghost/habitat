@@ -223,15 +223,19 @@ $H session list web | grep -q 'main  *shell  *running  *0 ' || fail "the session
 step "the end of a session is reported, with its exit code"
 code=0; (printf 'exit 7\n'; sleep 2) | $H session attach web main >/dev/null 2>&1 || code=$?
 [ "$code" = 7 ] || fail "attach ended with $code, expected the session's 7"
-$H session list web | grep -q 'ended (7)' || fail "the ended session is not listed as such"
+$H session list --all web | grep -q 'ended (7)' || fail "the ended session is not listed as such"
+if $H session list web | grep -q 'ended (7)'; then fail "an ended session is listed without --all"; fi
+$H session list web | grep -q '1 ended' || fail "nothing says that a session ended: $($H session list web)"
+$H session stop web main | grep -q 'Removed session .* from the list of web (it had ended with an error, exit code 7)' || fail "removing an ended session did not say so"
 expect_fail "no such session" $H session attach web nope
 expect_fail "session name" $H session start web --detach --name 'Not A Name'
 
 step "stopping a session ends what it started"
 $H session start web -d --name bg -- sh -c 'sleep 4242 & sleep 4243' >/dev/null
 i=0; until [ "$(running '^sleep 424')" = 2 ]; do i=$((i+1)); [ $i -lt 20 ] || fail "the session's command is not running"; sleep 0.5; done
-$H session stop web bg | grep -q 'ended by signal' || fail "stop did not report the end"
+$H session stop web bg | grep -q 'Stopped session .* in web' || fail "stop did not say what it did"
 i=0; until [ "$(running '^sleep 424')" = 0 ]; do i=$((i+1)); [ $i -lt 20 ] || fail "a stopped session left processes behind"; sleep 0.5; done
+if $H session list --all web | grep -q ' bg '; then fail "a stopped session is still listed"; fi
 
 step "stop and start"
 $H env stop web >/dev/null
@@ -313,7 +317,7 @@ ran() { # ran <environment>: what the stand-in recorded, once it has
   echo "$out"
 }
 $H session start web --claude --name cc --detach -- --continue >/dev/null
-[ "$(ran web)" = "version=9.9.1 args=--continue updates=1" ] || fail "started as: $(ran web)"
+[ "$(ran web)" = "version=9.9.1 args=--name web-cc --continue updates=1" ] || fail "started as: $(ran web)"
 $H session list web | grep -q 'claude-code.*/opt/agents/claude-code/9.9.1/claude' || fail "the session is not listed as Claude Code"
 if inside sh -c 'touch /opt/agents/claude-code/9.9.1/x || echo x >> /opt/agents/claude-code/9.9.1/claude' 2>/dev/null; then
   fail "the environment can change the program"
@@ -323,7 +327,7 @@ printf 'name: tuned\nagents:\n  - type: claude-code\n    version: 9.9.2\n    per
 $H env create -f "$m" >/dev/null
 rm -f "$m"
 $H session start tuned --claude --name cc --detach >/dev/null
-[ "$(ran tuned)" = "version=9.9.2 args=--permission-mode plan --model opus --verbose updates=1" ] || fail "started as: $(ran tuned)"
+[ "$(ran tuned)" = "version=9.9.2 args=--permission-mode plan --model opus --name tuned-cc --verbose updates=1" ] || fail "started as: $(ran tuned)"
 expect_fail "default version" $H agent remove 9.9.1
 $H session stop tuned cc >/dev/null
 $H session stop web cc >/dev/null
