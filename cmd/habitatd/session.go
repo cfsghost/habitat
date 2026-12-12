@@ -146,7 +146,7 @@ func ctlSession(c *api.Client, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Println(stopMessage(args[0], args[1], s))
+		fmt.Println(stopMessage(args[0], s))
 		return nil
 	default:
 		return fmt.Errorf("unknown session command %q\n%s", cmd, sessionUsage)
@@ -160,7 +160,11 @@ func ctlSession(c *api.Client, args []string) error {
 // Which of the two things the request did is what the helper answered. An
 // older helper does not say, and ends a running session without taking it
 // off the list; then the message says what is known and what to do.
-func stopMessage(environment, ref string, s api.Session) string {
+//
+// What it says to do names the session by the ID that was answered, after a
+// look at the list. Not by the name the user gave: a name can be used again,
+// and then means the running session, which the same command would stop.
+func stopMessage(environment string, s api.Session) string {
 	switch s.Outcome {
 	case "stopped":
 		return fmt.Sprintf("Stopped session %s in %s.", s.ID, environment)
@@ -174,8 +178,12 @@ func stopMessage(environment, ref string, s api.Session) string {
 		}
 		return fmt.Sprintf("Removed session %s from the list of %s (%s).", s.ID, environment, how)
 	}
-	return fmt.Sprintf("Session %s in %s is not running (%s). This environment was started by an older Habitat, which may keep the session listed. If it is, run the same command again: habitat session stop %s %s\nOnce the environment has been stopped and started again (habitat env stop %s, then habitat env start %s), one command does both.",
-		s.ID, environment, attachpkg.Ending(stream.Status{Ended: true, ExitCode: s.ExitCode, Signal: s.Signal}), environment, ref, environment, environment)
+	return fmt.Sprintf("Session %s in %s is not running (%s). This environment was started by an older Habitat, which may keep the session listed.\n"+
+		"To clear it, first look: habitat session list --all %s\n"+
+		"If session %s is there as ended, remove it by its ID: habitat session stop %s %s\n"+
+		"Once the environment has been stopped and started again (habitat env stop %s, then habitat env start %s), one command does both.",
+		s.ID, environment, attachpkg.Ending(stream.Status{Ended: true, ExitCode: s.ExitCode, Signal: s.Signal}),
+		environment, s.ID, environment, s.ID, environment, environment)
 }
 
 // The command line on the user's machine says, with these, that it speaks
