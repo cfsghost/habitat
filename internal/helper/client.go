@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/coder/websocket"
 
@@ -78,6 +80,37 @@ func (c *Client) Sessions(ctx context.Context) ([]Session, error) {
 	return res, err
 }
 
+// statusText names an HTTP status in words of this program's own. The words
+// that came with it are not used: whoever answers on the socket chose them.
+func statusText(code int) string {
+	if t := http.StatusText(code); t != "" {
+		return fmt.Sprintf("%d %s", code, t)
+	}
+	return fmt.Sprintf("status %d", code)
+}
+
+// clean makes the words of a refusal safe to show. They come from inside the
+// Environment, where a program can take the helper's place, and they end up
+// on the user's terminal: what a terminal would act on instead of showing is
+// replaced, and the length is limited.
+func clean(s string) string {
+	const most = 300
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n == most {
+			b.WriteString("...")
+			break
+		}
+		if !unicode.IsPrint(r) {
+			r = '?'
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
 // RemoveSession ends a session if it runs and forgets it. The answer's
 // Outcome says which it was.
 func (c *Client) RemoveSession(ctx context.Context, ref string) (Session, error) {
@@ -108,9 +141,10 @@ func (c *Client) Attach(ctx context.Context, ref string) (stream.Conn, error) {
 				json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&e)
 			}
 			if e.Message == "" {
-				e.Message = resp.Status
+				// The status line has words chosen by whoever answers.
+				e.Message = statusText(resp.StatusCode)
 			}
-			return nil, fmt.Errorf("%w: %s", ErrRefused, e.Message)
+			return nil, fmt.Errorf("%w: %s", ErrRefused, clean(e.Message))
 		}
 		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
 	}
@@ -176,9 +210,9 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	if resp.StatusCode/100 != 2 {
 		var e Error
 		if json.Unmarshal(data, &e) == nil && e.Message != "" {
-			return fmt.Errorf("%w: %s", ErrRefused, e.Message)
+			return fmt.Errorf("%w: %s", ErrRefused, clean(e.Message))
 		}
-		return fmt.Errorf("%w: %s", ErrRefused, resp.Status)
+		return fmt.Errorf("%w: %s", ErrRefused, statusText(resp.StatusCode))
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("the helper's reply is not valid: %v", err)

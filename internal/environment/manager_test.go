@@ -35,7 +35,13 @@ type fakeRuntime struct {
 	hostCPUs   int // 0 means 4
 	failInfo   error
 	failRemove error
-	exitOnRun  bool // containers stop right after starting
+	failState  error // the state of a container cannot be asked
+	// After this many answers about the state of a container, the next
+	// question fails, once. 0 means never.
+	failStateAfter int
+	failStateOnce  bool
+	failCreateOnce error // the next creation fails, the ones after do not
+	exitOnRun      bool  // containers stop right after starting
 }
 
 type fakeContainer struct {
@@ -86,6 +92,10 @@ func (f *fakeRuntime) CreateContainer(_ context.Context, s runtime.ContainerSpec
 	if f.failCreate != nil {
 		return "", f.failCreate
 	}
+	if err := f.failCreateOnce; err != nil {
+		f.failCreateOnce = nil
+		return "", err
+	}
 	host := f.hostCPUs
 	if host == 0 {
 		host = 4
@@ -127,6 +137,18 @@ func (f *fakeRuntime) RemoveContainer(_ context.Context, id string, _ time.Durat
 func (f *fakeRuntime) ContainerState(_ context.Context, id string) (runtime.ContainerState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failState != nil {
+		return runtime.ContainerState{}, f.failState
+	}
+	if f.failStateOnce {
+		f.failStateOnce = false
+		return runtime.ContainerState{}, errors.New("docker does not answer")
+	}
+	if f.failStateAfter > 0 {
+		if f.failStateAfter--; f.failStateAfter == 0 {
+			f.failStateOnce = true
+		}
+	}
 	c, ok := f.containers[id]
 	if !ok {
 		return runtime.ContainerState{}, runtime.ErrNotFound
@@ -276,12 +298,13 @@ func newManagerWithHelper(root string, st *store.Store, rt Runtime) (*Manager, *
 	}
 	hp := &fakeHelper{rt: rt.(*fakeRuntime), root: root}
 	return NewManager(Config{
-		HelperBuild: build,
-		HelperWait:  300 * time.Millisecond,
-		DataRoot:    root,
-		BaseImage:   "base:test",
-		UID:         os.Getuid(),
-		GID:         os.Getgid(),
+		HelperBuild:    build,
+		HelperWait:     300 * time.Millisecond,
+		ReconcileRetry: 10 * time.Millisecond,
+		DataRoot:       root,
+		BaseImage:      "base:test",
+		UID:            os.Getuid(),
+		GID:            os.Getgid(),
 		Self: func(context.Context) (runtime.Self, error) {
 			return runtime.Self{Name: "habitat", DataVolume: "habitat-data"}, nil
 		},
@@ -1085,7 +1108,9 @@ func TestUnusedHelperBuildsAreRemoved(t *testing.T) {
 	// If the containers cannot be listed, nothing is removed.
 	os.Mkdir(filepath.Join(store, "cccccccccccccccc"), 0o755)
 	fx.rt.failList = errors.New("docker is down")
-	fx.m.Reconcile(ctx)
+	if err := fx.m.pruneHelpers(ctx); err == nil {
+		t.Error("no error without the list of containers")
+	}
 	if _, err := os.Stat(filepath.Join(store, "cccccccccccccccc")); err != nil {
 		t.Error("a build was removed without knowing which are in use")
 	}
@@ -1360,5 +1385,205 @@ func TestSessionListIsCleaned(t *testing.T) {
 	}
 	if s := list[2]; s.ID != "5" || s.ExitCode != 255 || len(s.Signal) > 40 || len(s.Command) > 210 {
 		t.Errorf("%+v", s)
+	}
+}
+
+// An agent can put links anywhere in its own directories. Deleting the
+// Environment removes the links, never what they point to (design 5.6).
+func TestDeleteDoesNotFollowLinks(t *testing.T) {
+	fx := setup(t)
+	e := fx.create(t, "name: web")
+	other := fx.create(t, "name: other")
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(outside, "kept"), []byte("x"), 0o600)
+	otherFile := filepath.Join(fx.root, "environments", other.ID, "workspace", "theirs")
+	os.WriteFile(otherFile, []byte("y"), 0o600)
+
+	dir := filepath.Join(fx.root, "environments", e.ID)
+	for _, link := range []struct{ target, name string }{
+		{outside, filepath.Join(dir, "workspace", "out")},
+		{filepath.Join(outside, "kept"), filepath.Join(dir, "home", "file")},
+		{filepath.Join(fx.root, "environments", other.ID, "workspace"), filepath.Join(dir, "tools", "neighbour")},
+		{fx.root, filepath.Join(dir, "workspace", "deep")},
+	} {
+		if err := os.Symlink(link.target, link.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fx.m.Delete(ctx, "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("data not removed: %v", err)
+	}
+	for _, p := range []string{filepath.Join(outside, "kept"), otherFile, filepath.Join(fx.root, "environments", other.ID)} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("deleting an environment removed something a link in it pointed to: %v", err)
+		}
+	}
+}
+
+// Habitat mounts only directories it made itself. One that has become a
+// link is not mounted, wherever it points: the container is not started.
+func TestLinkInPlaceOfAMountedDirectoryIsRefused(t *testing.T) {
+	for _, d := range []string{"workspace", "home", "tools", "run"} {
+		t.Run(d, func(t *testing.T) {
+			fx := setup(t)
+			e := fx.create(t, "name: web")
+			if _, err := fx.m.Stop(ctx, "web"); err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(fx.root, "environments", e.ID, d)
+			if err := os.RemoveAll(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(t.TempDir(), p); err != nil {
+				t.Fatal(err)
+			}
+			got, err := fx.m.Start(ctx, "web")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Phase != PhaseFailed || !strings.Contains(got.LastError, d+" directory") {
+				t.Errorf("phase %s, last error %q", got.Phase, got.LastError)
+			}
+			if len(fx.rt.containers) != 0 {
+				t.Errorf("a container was created with a link in place of %s", d)
+			}
+		})
+	}
+}
+
+// After a reboot the runtime may not answer yet when Habitat starts. What
+// could not be found out then is found out later: Environments that should
+// run come back, and none is called Failed for the runtime's silence.
+func TestReconcileTriesAgainWhenTheRuntimeDoesNotAnswer(t *testing.T) {
+	for name, silence := range map[string]func(rt *fakeRuntime, on bool){
+		"the state of a container cannot be asked": func(rt *fakeRuntime, on bool) {
+			rt.mu.Lock()
+			defer rt.mu.Unlock()
+			rt.failState = nil
+			if on {
+				rt.failState = errors.New("docker is down")
+			}
+		},
+		"nothing can be asked": func(rt *fakeRuntime, on bool) {
+			rt.mu.Lock()
+			defer rt.mu.Unlock()
+			rt.failList, rt.failState, rt.failCreate = nil, nil, nil
+			if on {
+				rt.failList, rt.failState, rt.failCreate = errors.New("docker is down"), errors.New("docker is down"), errors.New("docker is down")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := setup(t)
+			kept := fx.create(t, "name: kept")     // its container still runs
+			back := fx.create(t, "name: back")     // its container stopped with the host
+			fx.create(t, "name: resting")          // stopped by the user
+			broken := fx.create(t, "name: broken") // fails for a reason of its own
+			if _, err := fx.m.Stop(ctx, "resting"); err != nil {
+				t.Fatal(err)
+			}
+			fx.rt.mu.Lock()
+			fx.rt.containers[back.ContainerID].running = false
+			fx.rt.containers[broken.ContainerID].running = false
+			fx.rt.mu.Unlock()
+			os.WriteFile(filepath.Join(fx.root, "environments", broken.ID, "manifest.yaml"), []byte("name: broken\nimage: none:1\n"), 0o644)
+
+			silence(fx.rt, true)
+			m := newManager(fx.root, fx.st, fx.rt)
+			done := make(chan struct{})
+			go func() { m.Reconcile(ctx); close(done) }()
+
+			// While the runtime is silent nothing is decided.
+			time.Sleep(60 * time.Millisecond)
+			select {
+			case <-done:
+				t.Fatal("reconcile gave up while the runtime did not answer")
+			default:
+			}
+			for _, n := range []string{"kept", "back"} {
+				if row, _ := fx.st.EnvironmentByName(ctx, n); row.Phase == PhaseFailed || row.DesiredState != DesiredRunning {
+					t.Errorf("%s while the runtime is silent: %+v", n, row)
+				}
+			}
+
+			silence(fx.rt, false)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("reconcile did not finish once the runtime answered")
+			}
+			got := map[string]api.Environment{}
+			list, _ := m.List(ctx)
+			for _, e := range list {
+				got[e.Name] = e
+			}
+			if e := got["kept"]; e.Phase != PhaseRunning || e.ContainerID != kept.ContainerID {
+				t.Errorf("kept: a running container was not left alone: %+v", e)
+			}
+			if e := got["back"]; e.Phase != PhaseRunning || e.ContainerID == back.ContainerID {
+				t.Errorf("back: %+v", e)
+			}
+			if e := got["resting"]; e.Phase != PhaseStopped {
+				t.Errorf("resting: %+v", e)
+			}
+			// A failure that is the Environment's own is not tried forever.
+			if e := got["broken"]; e.Phase != PhaseFailed || !strings.Contains(e.LastError, "none:1") {
+				t.Errorf("broken: %+v", e)
+			}
+		})
+	}
+}
+
+// Reconcile stops trying when Habitat is told to stop.
+func TestReconcileEndsWithItsContext(t *testing.T) {
+	fx := setup(t)
+	fx.create(t, "name: web")
+	fx.rt.failList = errors.New("docker is down")
+	c, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { newManager(fx.root, fx.st, fx.rt).Reconcile(c); close(done) }()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconcile went on after its context ended")
+	}
+}
+
+// One question to the runtime decides whether an Environment is brought
+// back. Here the first answer says the container has stopped and the next
+// question about its state fails: it comes back all the same.
+func TestReconcileDecidesOnOneAnswer(t *testing.T) {
+	fx := setup(t)
+	e := fx.create(t, "name: web")
+	fx.rt.mu.Lock()
+	fx.rt.containers[e.ContainerID].running = false
+	fx.rt.failStateAfter = 1
+	fx.rt.mu.Unlock()
+	m := newManager(fx.root, fx.st, fx.rt)
+	m.Reconcile(ctx)
+	got, err := m.Get(ctx, "web")
+	if err != nil || got.Phase != PhaseRunning || got.ContainerID == e.ContainerID {
+		t.Errorf("%+v, %v", got, err)
+	}
+}
+
+// A request to the runtime that fails once while it otherwise answers does
+// not leave an Environment Failed.
+func TestReconcileTriesAgainAfterOneFailedRequest(t *testing.T) {
+	fx := setup(t)
+	e := fx.create(t, "name: web")
+	fx.rt.mu.Lock()
+	fx.rt.containers[e.ContainerID].running = false
+	fx.rt.failCreateOnce = errors.New("a request that went wrong")
+	fx.rt.mu.Unlock()
+	m := newManager(fx.root, fx.st, fx.rt)
+	m.Reconcile(ctx)
+	if got, err := m.Get(ctx, "web"); err != nil || got.Phase != PhaseRunning {
+		t.Errorf("%+v, %v", got, err)
 	}
 }

@@ -75,6 +75,13 @@ agents:
 
 An Environment created before this version of Habitat needs `bin/habitat env rebuild <name>` once before it can run Claude Code. Signing in to Claude from an Environment (a login shared by all of them) is milestone 1a.7.
 
+### When something is wrong
+
+- `bin/habitat env list` shows each Environment's phase and, for one that is `Failed`, the reason. `bin/habitat env start <name>` tries again.
+- After a reboot of the host, Docker starts the Habitat container and Habitat starts the Environments that were running. Sessions do not survive a reboot; a Claude Code conversation can be resumed in a new session (`bin/habitat session start <name> --claude -- --continue`).
+- If a command says that the helper in an Environment does not answer, `bin/habitat env rebuild <name>` replaces the container and keeps workspace, HOME and tools.
+- The service's log is the Habitat container's output: `docker logs habitat` (one JSON object per line).
+
 A manifest supports `name`, `description`, `image`, `agents` and `resources` (`cpus`, `memory`) so far. After rebuilding the `habitat:dev` image, run `bin/habitat up --recreate` to use it; running Environments are kept.
 
 The CLI reads `HABITAT_IMAGE`, `HABITAT_CONTAINER`, `HABITAT_VOLUME`, and `HABITAT_DOCKER_SOCKET`. The last one is the path of the Docker engine's socket, which is mounted into the Habitat container. On Linux it defaults to the socket the `docker` command is using (so rootless Docker works). Elsewhere it defaults to `/var/run/docker.sock`. Run `bin/habitat help` for the list.

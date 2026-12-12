@@ -70,6 +70,13 @@ step "the container is what the design asks for"
 [ "$(docker inspect -f '{{.HostConfig.Memory}}' "$ENV")" = 536870912 ] || fail "memory limit not applied"
 [ "$(docker inspect -f '{{.HostConfig.NanoCpus}}' "$ENV")" = 500000000 ] || fail "CPU limit not applied"
 [ "$(docker inspect -f '{{.HostConfig.Privileged}}' "$ENV")" = false ] || fail "container is privileged"
+[ "$(inside id -u)" != 0 ] || fail "the environment runs as root"
+[ "$(docker inspect -f '{{.Config.User}}' "$ENV")" = 1000:1000 ] || fail "the container's user is not the standard one"
+[ "$(docker inspect -f '{{len .HostConfig.CapAdd}}' "$ENV")" = 0 ] || fail "capabilities were added to the container"
+[ "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$ENV")" = 0 ] || fail "the container publishes ports"
+[ "$(docker inspect -f '{{.HostConfig.PidMode}}{{.HostConfig.IpcMode}}{{.HostConfig.UsernsMode}}' "$ENV" | grep -c host)" = 0 ] || fail "the container shares a namespace with the host"
+if inside sh -c 'command -v sudo' >/dev/null 2>&1; then fail "sudo is present in the environment"; fi
+if inside sh -c '[ -e /var/run/docker.sock ] || [ -e /run/docker.sock ]'; then fail "a Docker socket is visible in the environment"; fi
 if docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$ENV" | grep -q docker.sock; then
   fail "the Docker socket is mounted into the environment"
 fi
@@ -193,6 +200,24 @@ i=0; until [ "$(phase web)" = Running ] && docker inspect "$ENV" >/dev/null 2>&1
   i=$((i+1)); [ $i -lt 30 ] || fail "web did not come back"; sleep 1
 done
 
+step "after a reboot of the host, environments that were running come back"
+# What a reboot leaves: every container stopped, none removed. Docker then
+# starts the Habitat container again (restart policy), and only that one.
+$H env create resting >/dev/null
+$H env stop resting >/dev/null
+docker stop -t 2 "$ENV" "$OTHER" "$RUN" >/dev/null
+[ "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$RUN")" = unless-stopped ] || fail "Docker would not start Habitat again after a reboot"
+[ "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$ENV")" = no ] || fail "Docker, not Habitat, would start the environment"
+docker start "$RUN" >/dev/null
+i=0; until [ "$(phase web 2>/dev/null)" = Running ] && [ "$(phase other 2>/dev/null)" = Running ]; do
+  i=$((i+1)); [ $i -lt 30 ] || fail "environments did not come back: $($H env list)"; sleep 1
+done
+[ "$(inside cat /workspace/web/file)" = w ] || fail "workspace lost over a reboot"
+expect_phase resting Stopped
+if docker inspect "$RUN-env-resting" >/dev/null 2>&1; then fail "a stopped environment was started after a reboot"; fi
+$H env exec web -- true || fail "an environment that came back cannot be used"
+$H env delete resting --yes >/dev/null
+
 step "a session keeps running with nobody attached"
 running() { inside sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null; echo; done' | grep -c -- "$1" || true; }
 attached() { docker exec "$RUN" sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null; echo; done' | grep -c 'ctl session' || true; }
@@ -228,6 +253,12 @@ if $H session list web | grep -q 'ended (7)'; then fail "an ended session is lis
 $H session list web | grep -q '1 ended' || fail "nothing says that a session ended: $($H session list web)"
 $H session stop web main | grep -q 'Removed session .* from the list of web (it had ended with an error, exit code 7)' || fail "removing an ended session did not say so"
 expect_fail "no such session" $H session attach web nope
+expect_fail "habitat session list --all web" $H session stop web nope
+# What kind of error it is to the program is not shown to the user.
+case "$($H session stop web nope 2>&1)" in *invalid:*|*"refused by"*) fail "an error is shown with its internal prefix";; esac
+case "$($H env show nope 2>&1)" in "habitat: no environment named"*) ;; *) fail "unexpected wording: $($H env show nope 2>&1)";; esac
+expect_fail "unknown option --bogus" $H session start web --bogus
+expect_fail "option --name needs a value" $H session start web --name
 expect_fail "session name" $H session start web --detach --name 'Not A Name'
 
 step "stopping a session ends what it started"
@@ -418,6 +449,11 @@ expect_fail "not present on this host" $H env create noimage --image habitat-no-
 expect_phase noimage Failed
 expect_fail "not built on the Habitat base image" $H env create plain --image debian:trixie-slim
 expect_phase plain Failed
+
+step "a command that is not understood changes nothing"
+expect_fail "takes no arguments" $H down now
+docker inspect "$RUN" >/dev/null 2>&1 || fail "down with a wrong argument removed Habitat"
+expect_fail "--recreate" $H up --force
 
 step "delete removes the container and the data, and only that environment's"
 id=$($H env show web | awk '/^ID:/ {print $2}')

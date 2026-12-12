@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,6 +102,9 @@ type Config struct {
 	// HelperWait is how long a new container's helper gets to answer.
 	// 0 means DefaultHelperWait.
 	HelperWait time.Duration
+	// ReconcileRetry is the first pause before Reconcile tries again what
+	// the runtime did not answer for. 0 means DefaultReconcileRetry.
+	ReconcileRetry time.Duration
 	// ClaudeCode holds the installed versions of Claude Code. Without it no
 	// agent session can be started.
 	ClaudeCode *claudecode.Store
@@ -315,19 +319,108 @@ func (m *Manager) Delete(ctx context.Context, name string) error {
 // Reconcile brings every Environment in line with its desired state. It runs
 // when Habitat starts. A container that is already running is kept, so that
 // restarting Habitat does not end the sessions inside it.
+//
+// The container runtime may not answer yet at that moment, after a reboot
+// for one. An Environment whose state could then not be found out, or whose
+// container could not be made for that reason, is left as it is and tried
+// again, with growing pauses, until the runtime has answered for it or ctx
+// ends. An Environment that fails while the runtime answers is tried a few
+// times, because a single request can fail; after that it stays Failed, as
+// its container would if it stopped later.
 func (m *Manager) Reconcile(ctx context.Context) {
 	rows, err := m.st.Environments(ctx)
 	if err != nil {
 		m.log.Error("reconcile: list environments", "error", err)
 		return
 	}
+	names := make([]string, 0, len(rows))
 	for _, row := range rows {
-		_, err := m.operate(ctx, row.Name, func(ctx context.Context, e *store.Environment) error {
+		names = append(names, row.Name)
+	}
+	tries := map[string]int{}
+	pause := m.cfg.ReconcileRetry
+	if pause <= 0 {
+		pause = DefaultReconcileRetry
+	}
+	for {
+		names = m.reconcile(ctx, names, tries)
+		if len(names) == 0 {
+			break
+		}
+		m.log.Warn("these environments could not be brought back yet and are tried again", "environments", names, "in", pause.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+		pause = min(pause*2, 16*max(m.cfg.ReconcileRetry, DefaultReconcileRetry))
+	}
+	m.cleanUtilities(ctx)
+	if err := m.pruneHelpers(ctx); err != nil {
+		m.log.Error("remove unused helper builds", "error", err)
+	}
+}
+
+// DefaultReconcileRetry is the first pause before Environments that could
+// not be brought back because the runtime did not answer are tried again.
+// The pauses double up to 16 times this.
+const DefaultReconcileRetry = 2 * time.Second
+
+// answers reports whether the container runtime can be asked right now.
+func (m *Manager) answers(ctx context.Context) bool {
+	_, err := m.rt.ContainersByLabel(ctx, map[string]string{LabelRole: RoleEnvironment})
+	return err == nil
+}
+
+// reconcileTries is how many times Reconcile tries to bring back an
+// Environment that fails while the runtime answers. A single request to the
+// runtime can fail and the next one succeed, so one failure does not show
+// that the reason is the Environment's own.
+const reconcileTries = 3
+
+// reconcile makes one pass over the named Environments and returns those
+// that have to be tried again. tries counts, by name, the passes in which
+// an Environment was worked on and did not end up as wanted.
+func (m *Manager) reconcile(ctx context.Context, names []string, tries map[string]int) (again []string) {
+	if !m.answers(ctx) {
+		return names
+	}
+	for _, name := range names {
+		unsure := false
+		got, err := m.operate(ctx, name, func(ctx context.Context, e *store.Environment) error {
 			switch {
 			case e.Phase == PhaseDeleting:
 				return m.delete(ctx, e)
 			case e.DesiredState == DesiredRunning:
-				if e.Phase == PhaseRunning && m.running(ctx, e) {
+				// The runtime is asked once, and that one answer decides.
+				// Asking again could get another answer, or none.
+				alive := false
+				if e.Phase == PhaseRunning {
+					reason := "the container no longer exists"
+					if e.ContainerID != "" {
+						st, err := m.rt.ContainerState(ctx, e.ContainerID)
+						switch {
+						case errors.Is(err, runtime.ErrNotFound):
+						case err != nil:
+							// Not knowing is not a reason to replace a
+							// container, nor to call it running.
+							unsure = true
+							return nil
+						case st.Running:
+							alive = true
+						default:
+							reason = "the container is not running: " + describe(st)
+						}
+					}
+					if !alive {
+						// Recorded, so that nothing below has to ask again
+						// whether a container is there to be kept.
+						if err := m.setPhase(ctx, e, PhaseFailed, reason); err != nil {
+							return err
+						}
+					}
+				}
+				if alive {
 					// A container from before Habitat had a helper has no
 					// sessions to lose and cannot be used as it is.
 					if c, ok := m.runningContainer(ctx, e); ok && c.Labels[LabelHelper] == "" {
@@ -362,14 +455,30 @@ func (m *Manager) Reconcile(ctx context.Context) {
 				return m.stop(ctx, e)
 			}
 		})
+		if errors.Is(err, api.ErrNotFound) {
+			continue // deleted, by this pass or by the user
+		}
 		if err != nil {
-			m.log.Error("reconcile", "environment", row.Name, "error", err)
+			m.log.Error("reconcile", "environment", name, "error", err)
+		}
+		if unsure {
+			again = append(again, name)
+			continue
+		}
+		if err == nil && (got.DesiredState != DesiredRunning || got.Phase == PhaseRunning) {
+			continue
+		}
+		// It did not end up as wanted. While the runtime does not answer
+		// that says nothing about the Environment, however long it takes.
+		// While it answers, the failure may still have been one request
+		// that went wrong, so it is tried a few times before it stands.
+		if !m.answers(ctx) {
+			again = append(again, name)
+		} else if tries[name]++; tries[name] < reconcileTries {
+			again = append(again, name)
 		}
 	}
-	m.cleanUtilities(ctx)
-	if err := m.pruneHelpers(ctx); err != nil {
-		m.log.Error("remove unused helper builds", "error", err)
-	}
+	return again
 }
 
 // pruneHelpers removes helper builds that no container was started with.
@@ -722,6 +831,9 @@ func (m *Manager) mustRun(ctx context.Context, e *store.Environment) error {
 func helperError(name string, err error) error {
 	switch {
 	case errors.Is(err, helper.ErrRefused):
+		if strings.Contains(err.Error(), "no such session") {
+			return fmt.Errorf("%w: %v. To see the sessions of %s: habitat session list --all %s", api.ErrInvalid, err, name, name)
+		}
 		return fmt.Errorf("%w: %v", api.ErrInvalid, err)
 	case errors.Is(err, helper.ErrUnreachable):
 		return fmt.Errorf("%w: the helper in environment %q does not answer. Rebuild it with: habitat env rebuild %s (%v)", api.ErrConflict, name, name, err)

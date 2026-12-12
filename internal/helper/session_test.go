@@ -1,12 +1,15 @@
 package helper
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -299,6 +302,15 @@ func TestSessionRefusals(t *testing.T) {
 	if _, err := c.RemoveSession(bg, "9"); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "no such session") {
 		t.Errorf("remove: %v", err)
 	}
+	// The words of a refusal reach the user's terminal, and whoever answers
+	// on the socket chooses them: here the name asked for comes back in
+	// them. Nothing a terminal would act on is passed along.
+	if _, err := c.RemoveSession(bg, "a\x1b]0;x\x07b"); err == nil || strings.ContainsAny(err.Error(), "\x1b\x07") {
+		t.Errorf("a refusal is passed on as it came: %q", err)
+	}
+	if got := clean(strings.Repeat("x", 1000) + "\n"); len(got) != 303 {
+		t.Errorf("a refusal of %d characters is passed on", len(got))
+	}
 	// A failed start uses no ID.
 	if s, err := c.StartSession(bg, shell("")); err != nil || s.ID != "2" {
 		t.Errorf("%+v, %v", s, err)
@@ -566,4 +578,41 @@ func TestStoppingTheHelperEndsItsSessions(t *testing.T) {
 	}
 	stop()
 	waitGone(t, "the session's shell", s.PID)
+}
+
+// A refusal that is not in the helper's own form is named by its number.
+// The words of the status line come from whoever answers on the socket.
+func TestStatusLineOfARefusalIsNotPassedOn(t *testing.T) {
+	dir, err := os.MkdirTemp("", "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "s")
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				bufio.NewReader(conn).ReadString('\n')
+				fmt.Fprintf(conn, "HTTP/1.1 418 %s\x1b]0;x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", strings.Repeat("y", 1000))
+			}()
+		}
+	}()
+	c := NewClient(socket)
+	_, err = c.Sessions(bg)
+	if !errors.Is(err, ErrRefused) || len(err.Error()) > 100 || strings.Contains(err.Error(), "\x1b") || strings.Contains(err.Error(), "yy") || !strings.Contains(err.Error(), "418") {
+		t.Errorf("%d bytes: %q", len(fmt.Sprint(err)), err)
+	}
+	if _, err := c.Attach(bg, "1"); err == nil || len(err.Error()) > 100 || strings.Contains(err.Error(), "\x1b") || strings.Contains(err.Error(), "yy") {
+		t.Errorf("attach: %d bytes: %q", len(fmt.Sprint(err)), err)
+	}
 }

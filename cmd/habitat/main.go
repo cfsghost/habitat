@@ -135,11 +135,20 @@ func main() {
 	var err error
 	switch args[0] {
 	case "up":
-		_, err = up(cfg, len(args) > 1 && args[1] == "--recreate")
+		if len(args) > 2 || (len(args) == 2 && args[1] != "--recreate") {
+			err = fmt.Errorf("up takes no arguments other than --recreate, got %q", strings.Join(args[1:], " "))
+			break
+		}
+		_, err = up(cfg, len(args) > 1)
 		if err == nil {
 			fmt.Println("Habitat is running.")
 		}
 	case "down":
+		if len(args) > 1 {
+			// Nothing is stopped on a command that was not understood.
+			err = fmt.Errorf("down takes no arguments, got %q", strings.Join(args[1:], " "))
+			break
+		}
 		err = down(cfg)
 	default:
 		if args[0] == "version" {

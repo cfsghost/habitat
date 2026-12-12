@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,10 +40,36 @@ func main() {
 	if err != nil {
 		// errFailed follows output that already explains the failure.
 		if err != errFailed {
-			fmt.Fprintln(os.Stderr, "habitat:", err)
+			fmt.Fprintln(os.Stderr, "habitat:", plain(err.Error()))
 		}
 		os.Exit(1)
 	}
+}
+
+// plain turns an error into what the user reads. The words an error starts
+// with say what kind it is to the program (which HTTP status, who refused);
+// to the user they are noise in front of the reason. The flag package's
+// words for a wrong option are replaced by ones that name the option as it
+// is typed.
+func plain(msg string) string {
+	for _, kind := range []string{"not found: ", "conflict: ", "invalid: ", "refused by the helper: "} {
+		msg = strings.TrimPrefix(msg, kind)
+	}
+	if rest, ok := strings.CutPrefix(msg, "flag provided but not defined: -"); ok {
+		name, more, _ := strings.Cut(rest, "\n")
+		msg = "unknown option --" + strings.TrimLeft(name, "-")
+		if more != "" {
+			msg += "\n" + more
+		}
+	}
+	if rest, ok := strings.CutPrefix(msg, "flag needs an argument: -"); ok {
+		name, more, _ := strings.Cut(rest, "\n")
+		msg = "option --" + strings.TrimLeft(name, "-") + " needs a value"
+		if more != "" {
+			msg += "\n" + more
+		}
+	}
+	return msg
 }
 
 // exitDockerUnreachable is the exit code of `ctl ready` when the service
