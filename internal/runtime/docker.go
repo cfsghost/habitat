@@ -118,6 +118,12 @@ func (d *Docker) CreateContainer(ctx context.Context, s ContainerSpec) (string, 
 	}
 	mounts := make([]mount.Mount, 0, len(s.Mounts))
 	for _, m := range s.Mounts {
+		if m.Host != "" {
+			// A bind mount given this way, unlike one given as a "bind",
+			// is refused when its source does not exist.
+			mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: m.Host, Target: m.Target, ReadOnly: m.ReadOnly})
+			continue
+		}
 		mounts = append(mounts, mount.Mount{
 			Type:          mount.TypeVolume,
 			Source:        m.Volume,

@@ -91,6 +91,16 @@ const usageText = `usage: habitat <command>
   env exec <name> [--timeout SECONDS] -- <command> [arguments...]
                           run a command in the environment and print its output
 
+  share add <environment> <folder> [<path-in-environment>] [--rw]
+                          open a folder of this computer to the environment,
+                          read-only unless --rw is given
+  share add <environment> <folder> --workspace [--ro]
+                          use the folder as the environment's workspace
+  share list <environment>
+  share remove <environment> <path-in-environment> | --workspace
+                          a change takes effect when the environment's
+                          container is made: habitat env rebuild <environment>
+
   session start <environment> [--name NAME] [--detach] [-- <command> [arguments...]]
                           start a shell, or a command, on a terminal of its own
                           and attach to it. It keeps running when you leave
@@ -153,6 +163,10 @@ func main() {
 	default:
 		if args[0] == "version" {
 			fmt.Printf("Habitat CLI:     %s (commit %s)\n", version.Version, version.Commit)
+		}
+		// A folder to share is looked at before anything is started.
+		if args, err = shareInput(cfg, args); err != nil {
+			break
 		}
 		var c container
 		if c, err = up(cfg, false); err == nil {

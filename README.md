@@ -75,6 +75,28 @@ agents:
 
 An Environment created before this version of Habitat needs `bin/habitat env rebuild <name>` once before it can run Claude Code. Signing in to Claude from an Environment (a login shared by all of them) is milestone 1a.7.
 
+### Sharing a folder of your computer
+
+An Environment sees none of your computer's folders unless you share one with it:
+
+```sh
+bin/habitat share add web ~/notes                 # read-only, at /workspace/notes
+bin/habitat share add web ~/data /data --rw       # at a path you choose; the agent can change it
+bin/habitat share add web ~/code/web --workspace  # the folder becomes the workspace (read-write; --ro for read-only)
+bin/habitat share list web
+bin/habitat share remove web /workspace/notes     # or: --workspace
+bin/habitat env rebuild web                       # a change takes effect with a new container
+```
+
+- A share is mounted when the Environment's container is made, so adding or removing one changes nothing in a running Environment until `env rebuild`, which ends the sessions in it. `share list` shows what is mounted and what is waiting.
+- With `--workspace` the folder takes the place of the workspace Habitat keeps for the Environment, which stays stored and is used again when the share is removed. Use this for a project you also open in an editor on your computer.
+- A share inside the home directory, over a system directory or over one of Habitat's own is refused; `/workspace/<something>` always works.
+- Docker has to run on this computer. With a Docker engine reached over the network (`ssh://`, `tcp://`) `share add` is refused, because the path would name a folder of that other computer.
+- The folder must exist. If it is gone when the Environment starts (an unplugged disk, for example), the Environment is `Failed` and says so; put the folder back or remove the share, then `env start`.
+- An agent can read everything in a shared folder, and change it if the share is read-write. Share a project folder, not your home folder; Habitat warns about folders that usually hold keys or logins and refuses those that would hand over control of Docker.
+- Shares belong to this computer: they are not part of the manifest. Deleting an Environment never touches a shared folder.
+- On Linux the Environment's user has user ID 1000. A folder owned by another user is readable only as far as its permissions allow others, and writable only if they do. On macOS Docker maps ownership for you, and the folder has to be one Docker is allowed to share (your home folder is, by default).
+
 ### When something is wrong
 
 - `bin/habitat env list` shows each Environment's phase and, for one that is `Failed`, the reason. `bin/habitat env start <name>` tries again.

@@ -53,6 +53,52 @@ type CreateEnvironment struct {
 	Manifest string `json:"manifest"`
 }
 
+// Share is a folder of the host opened to one Environment.
+type Share struct {
+	// HostPath is the folder as the Docker host names it.
+	HostPath string `json:"hostPath"`
+	// Target is where it is in the Environment.
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"readOnly"`
+	// Workspace marks the share used as the Environment's workspace.
+	Workspace bool `json:"workspace,omitempty"`
+	// Mounted says whether the Environment's running container has it.
+	// A share is mounted when a container is made, never later.
+	Mounted bool `json:"mounted"`
+	// Unknown is set when Docker did not say what the Environment's
+	// container has mounted. Mounted then means nothing.
+	Unknown bool `json:"unknown,omitempty"`
+}
+
+// Shares is the answer of GET /v1/environments/{name}/shares.
+type Shares struct {
+	Shares []Share `json:"shares"`
+	// Removed counts shares that were removed and that the running
+	// container still has mounted.
+	Removed int `json:"removed,omitempty"`
+	// Unknown is set when Docker did not say what the Environment's
+	// container has mounted: Removed and every Mounted then mean nothing.
+	Unknown bool `json:"unknown,omitempty"`
+}
+
+// AddShare is the body of POST /v1/environments/{name}/shares.
+type AddShare struct {
+	// HostPath is an absolute path on the Docker host. Habitat cannot see
+	// the host's files and does not check that it exists.
+	HostPath string `json:"hostPath"`
+	// Target is an absolute path in the Environment. Empty means a folder
+	// of the host folder's name next to the workspace.
+	Target string `json:"target,omitempty"`
+	// Write lets the Environment change the folder. Without it the folder
+	// is read-only, unless Workspace is set.
+	Write bool `json:"write,omitempty"`
+	// ReadOnly makes a workspace share read-only.
+	ReadOnly bool `json:"readOnly,omitempty"`
+	// Workspace uses the folder as the Environment's workspace, in place of
+	// its own. Target must then be empty.
+	Workspace bool `json:"workspace,omitempty"`
+}
+
 // ExecRequest is the body of POST /v1/environments/{name}/exec: run one
 // command in the Environment, as its user, and wait for it to end.
 type ExecRequest struct {

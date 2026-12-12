@@ -14,8 +14,13 @@ import (
 // ErrNotFound means the container, image or network does not exist.
 var ErrNotFound = errors.New("not found")
 
-// Mount attaches a directory of a volume to a path in the container.
+// Mount attaches a directory to a path in the container: a directory of a
+// volume, or, when Host is set, a folder of the Docker host.
 type Mount struct {
+	// Host is an absolute path on the Docker host. It must exist: the
+	// container is not created otherwise, and nothing is made there.
+	// Volume, Subpath and NoCopy are not used with it.
+	Host     string
 	Volume   string // volume name
 	Subpath  string // directory inside the volume; it must already exist
 	Target   string // absolute path in the container

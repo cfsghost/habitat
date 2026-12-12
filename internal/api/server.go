@@ -42,6 +42,12 @@ type Environments interface {
 	Delete(ctx context.Context, name string) error
 	Exec(ctx context.Context, name string, req ExecRequest) (ExecResult, error)
 
+	// Shares: folders of the host opened to an Environment.
+	Shares(ctx context.Context, name string) (Shares, error)
+	ShareAdd(ctx context.Context, name string, req AddShare) (Share, error)
+	// ShareRemove removes the share at a path in the Environment.
+	ShareRemove(ctx context.Context, name, target string) (Share, error)
+
 	// Sessions lists the sessions of one Environment, or of every running
 	// one when name is empty.
 	Sessions(ctx context.Context, name string) ([]Session, error)
@@ -96,6 +102,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/environments/{name}", s.handleEnvGet)
 	mux.HandleFunc("DELETE /v1/environments/{name}", s.handleEnvDelete)
 	mux.HandleFunc("POST /v1/environments/{name}/exec", s.handleEnvExec)
+	mux.HandleFunc("GET /v1/environments/{name}/shares", s.handleShareList)
+	mux.HandleFunc("POST /v1/environments/{name}/shares", s.handleShareAdd)
+	mux.HandleFunc("DELETE /v1/environments/{name}/shares", s.handleShareRemove)
 	mux.HandleFunc("GET /v1/sessions", s.handleSessionList)
 	mux.HandleFunc("GET /v1/environments/{name}/sessions", s.handleSessionList)
 	mux.HandleFunc("POST /v1/environments/{name}/sessions", s.handleSessionStart)
@@ -153,6 +162,40 @@ func (s *Server) handleEnvDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleShareList(w http.ResponseWriter, r *http.Request) {
+	shares, err := s.Environments.Shares(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, shares)
+}
+
+func (s *Server) handleShareAdd(w http.ResponseWriter, r *http.Request) {
+	var req AddShare
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
+		return
+	}
+	share, err := s.Environments.ShareAdd(r.Context(), r.PathValue("name"), req)
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, share)
+}
+
+// The share is named by its path in the Environment, in the query: a path
+// has slashes of its own.
+func (s *Server) handleShareRemove(w http.ResponseWriter, r *http.Request) {
+	share, err := s.Environments.ShareRemove(r.Context(), r.PathValue("name"), r.URL.Query().Get("target"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, share)
 }
 
 func (s *Server) handleEnvAction(w http.ResponseWriter, r *http.Request) {

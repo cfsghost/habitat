@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	_ "modernc.org/sqlite"
@@ -27,6 +28,15 @@ var migrations = []string{
 		last_error    TEXT NOT NULL DEFAULT '',
 		created_at    TEXT NOT NULL,
 		updated_at    TEXT NOT NULL
+	)`,
+	`CREATE TABLE shares (
+		environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+		target         TEXT NOT NULL,
+		host_path      TEXT NOT NULL,
+		read_only      INTEGER NOT NULL,
+		workspace      INTEGER NOT NULL DEFAULT 0,
+		created_at     TEXT NOT NULL,
+		PRIMARY KEY (environment_id, target)
 	)`,
 }
 
@@ -54,20 +64,32 @@ func Open(ctx context.Context, root string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, dataVersion: dv}
-	if err := s.migrate(ctx); err != nil {
+	if err := s.migrate(ctx, filepath.Join(root, "metadata")); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) migrate(ctx context.Context) error {
+// migrate brings the schema up to this build's. A database that already
+// holds data is first copied, whole, to a file next to it named after the
+// schema version it had, replacing an earlier copy of that version.
+func (s *Store) migrate(ctx context.Context, dir string) error {
 	var current int
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
 	if current > SchemaVersion {
 		return fmt.Errorf("database has schema version %d, but this build supports up to %d: upgrade Habitat", current, SchemaVersion)
+	}
+	if current > 0 && current < SchemaVersion {
+		copyTo := filepath.Join(dir, fmt.Sprintf("habitat.db.schema-%d", current))
+		if err := os.Remove(copyTo); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("save a copy of the database before upgrading it: %w", err)
+		}
+		if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", copyTo); err != nil {
+			return fmt.Errorf("save a copy of the database before upgrading it: %w", err)
+		}
 	}
 	for v := current; v < SchemaVersion; v++ {
 		tx, err := s.db.BeginTx(ctx, nil)

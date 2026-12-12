@@ -596,6 +596,7 @@ func (m *Manager) provision(ctx context.Context, e *store.Environment) error {
 	}
 	id, err := m.startContainer(ctx, e, spec)
 	if err != nil {
+		err = shareHint(e.Name, spec, err)
 		m.log.Error("provisioning failed", "environment", e.Name, "error", err)
 		return m.save(ctx, e, func(e *store.Environment) {
 			e.Phase, e.LastError, e.ContainerID = PhaseFailed, err.Error(), id
@@ -674,6 +675,10 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 	if err := shared.PrepareEnvironment(m.dir(e.ID), m.cfg.UID, m.cfg.GID); err != nil {
 		return none, fmt.Errorf("prepare the environment's directory for Claude Code: %w", err)
 	}
+	shareMounts, sharedWorkspace, shareLabel, err := m.shareMounts(ctx, e)
+	if err != nil {
+		return none, err
+	}
 	network := self.Name
 	if err := m.rt.EnsureNetwork(ctx, network, map[string]string{LabelInstance: self.Name}); err != nil {
 		return none, err
@@ -685,7 +690,13 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 	// this. It is Claude Code's default too, the host name, said outright.
 	env["CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX"] = e.Name
 	sub := func(name string) string { return path.Join("environments", e.ID, name) }
-	return runtime.ContainerSpec{
+	// The workspace is the Environment's own directory in the data volume,
+	// unless the user shared a host folder to be it (design 8.1).
+	workspaceMount := runtime.Mount{Volume: self.DataVolume, Subpath: sub("workspace"), Target: workspace, NoCopy: true}
+	if sharedWorkspace != nil {
+		workspaceMount = *sharedWorkspace
+	}
+	spec := runtime.ContainerSpec{
 		Name:     self.Name + "-env-" + e.Name,
 		Hostname: e.Name,
 		Image:    image,
@@ -707,9 +718,10 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 			LabelEnvName:  e.Name,
 			LabelHelper:   m.cfg.HelperBuild,
 			LabelAgents:   agentsMounted,
+			LabelShares:   shareLabel,
 		},
 		Mounts: []runtime.Mount{
-			{Volume: self.DataVolume, Subpath: sub("workspace"), Target: workspace, NoCopy: true},
+			workspaceMount,
 			// HOME is filled from the image the first time, which gives a new
 			// Environment the image's shell startup files.
 			{Volume: self.DataVolume, Subpath: sub("home"), Target: HomeDir},
@@ -731,7 +743,10 @@ func (m *Manager) plan(ctx context.Context, e *store.Environment) (runtime.Conta
 		Network: network,
 		CPUs:    mf.Resources.CPUs,
 		Memory:  memory,
-	}, nil
+	}
+	// Host folders the user shared. No other host folder is ever mounted.
+	spec.Mounts = append(spec.Mounts, shareMounts...)
+	return spec, nil
 }
 
 // startContainer removes whatever containers the Environment still has,

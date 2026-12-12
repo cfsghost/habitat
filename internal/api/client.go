@@ -67,6 +67,24 @@ func (c *Client) DeleteEnvironment(ctx context.Context, name string) error {
 }
 
 // Exec runs a command in an Environment and returns its output.
+func (c *Client) Shares(ctx context.Context, name string) (Shares, error) {
+	var out Shares
+	err := c.get(ctx, "/v1/environments/"+url.PathEscape(name)+"/shares", &out)
+	return out, err
+}
+
+func (c *Client) AddShare(ctx context.Context, name string, req AddShare) (Share, error) {
+	var out Share
+	err := c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/shares", req, &out)
+	return out, err
+}
+
+func (c *Client) RemoveShare(ctx context.Context, name, target string) (Share, error) {
+	var out Share
+	err := c.do(ctx, http.MethodDelete, "/v1/environments/"+url.PathEscape(name)+"/shares?target="+url.QueryEscape(target), nil, &out)
+	return out, err
+}
+
 func (c *Client) Exec(ctx context.Context, name string, req ExecRequest) (ExecResult, error) {
 	var res ExecResult
 	err := c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/exec", req, &res)

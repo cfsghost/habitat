@@ -14,6 +14,10 @@ RUN=habitat-it-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 export HABITAT_CONTAINER="$RUN" HABITAT_VOLUME="$RUN-data"
 H=./bin/habitat
 ENV=$RUN-env-web
+# Folders of this computer that the run shares with environments. They are
+# next to the built programs, which Docker can reach on every setup this
+# test has run on.
+SHARE=$PWD/bin/$RUN-share
 OTHER=$RUN-env-other
 
 fail() { echo "FAILED: $*" >&2; exit 1; }
@@ -34,6 +38,7 @@ cleanup() {
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
   docker rm -f "$RUN" >/dev/null 2>&1 || true
+  rm -rf "$SHARE" 2>/dev/null || true
   docker rmi "$RUN-entry" >/dev/null 2>&1 || true
   docker volume rm "$RUN-data" >/dev/null 2>&1 || true
   docker network rm "$RUN" >/dev/null 2>&1 || true
@@ -433,6 +438,68 @@ expect_fail "Repair it with: habitat agent install 9.9.1" $H session start web -
 expect_fail "not installed" $H session start tuned --claude --detach
 $H env delete tuned --yes >/dev/null
 
+step "a folder of this computer is in an environment only when it was shared with it"
+binds() { docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}>{{.Destination}} {{end}}{{end}}' "$1"; }
+[ -z "$(binds "$ENV")" ] || fail "a host folder is mounted that nobody shared: $(binds "$ENV")"
+mkdir -p "$SHARE/notes" "$SHARE/project" "$SHARE/gone"
+# The environment's user is not this one on every host.
+chmod 777 "$SHARE/project"
+echo from-host > "$SHARE/notes/a.txt"
+echo code > "$SHARE/project/main.txt"
+before=$(docker inspect -f '{{.Id}}' "$ENV")
+# Given the way a person would: a path relative to where they are.
+out=$(cd "$SHARE" && "$OLDPWD/bin/habitat" share add web notes)
+case "$out" in *"/workspace/notes (read-only)"*"habitat env rebuild web"*) ;; *) fail "share add said: $out";; esac
+[ "$(docker inspect -f '{{.Id}}' "$ENV")" = "$before" ] || fail "adding a share replaced the container"
+if inside test -e /workspace/notes; then fail "a share appeared in a running container"; fi
+case "$($H share list web)" in *"not yet"*) ;; *) fail "the share is not listed as waiting";; esac
+$H env rebuild web >/dev/null
+[ "$(inside cat /workspace/notes/a.txt)" = from-host ] || fail "the shared folder is not in the environment"
+if inside sh -c 'echo x > /workspace/notes/b.txt' 2>/dev/null; then fail "a read-only share was written to"; fi
+[ ! -e "$SHARE/notes/b.txt" ] || fail "a read-only share was written to"
+if docker exec "$OTHER" test -e /workspace/notes; then fail "other sees a folder shared with web"; fi
+[ -z "$(binds "$OTHER")" ] || fail "other has a host folder mounted"
+case "$($H share list web)" in *"not yet"*) fail "the share is still listed as waiting";; esac
+
+step "a folder of this computer can be the workspace, and both sides see changes at once"
+$H share add web "$SHARE/project" --workspace >/dev/null
+expect_fail "already uses" $H share add web "$SHARE/notes" --workspace
+$H env rebuild web >/dev/null
+[ "$(inside cat /workspace/web/main.txt)" = code ] || fail "the host folder is not the workspace"
+inside sh -c 'echo agent > /workspace/web/out.txt' || fail "the workspace cannot be written to"
+[ "$(cat "$SHARE/project/out.txt")" = agent ] || fail "what the environment wrote is not on this computer"
+echo live > "$SHARE/project/live.txt"
+[ "$(inside cat /workspace/web/live.txt)" = live ] || fail "what this computer wrote is not in the environment"
+[ "$($H env exec web -- pwd)" = /workspace/web ] || fail "commands do not start in the shared workspace"
+case "$($H share list web)" in *"/workspace/web (workspace)"*read-write*) ;; *) fail "share list: $($H share list web)";; esac
+
+step "shares that cannot be are refused, and one whose folder is gone is explained"
+expect_fail "does not exist" $H share add web "$SHARE/missing"
+# Docker on another computer would mount that computer's folder of this name.
+expect_fail "not on this computer" env DOCKER_HOST=ssh://nobody@habitat-test.invalid ./bin/habitat share add web "$SHARE/notes"
+expect_fail "is a file" $H share add web "$SHARE/notes/a.txt"
+expect_fail "home directory" $H share add web "$SHARE/notes" /home/dev/notes
+expect_fail "would cover" $H share add web "$SHARE/notes" /opt
+expect_fail "already shared" $H share add web "$SHARE/project" /workspace/notes
+expect_fail "controls Docker" $H share add web / 2>/dev/null
+expect_fail "no environment named" $H share add nope "$SHARE/notes"
+expect_fail "no share at" $H share remove web /nowhere
+$H share add other "$SHARE/gone" >/dev/null
+rmdir "$SHARE/gone"
+expect_fail "habitat share list other" $H env rebuild other
+expect_phase other Failed
+$H share remove other /workspace/gone >/dev/null
+$H env start other >/dev/null
+expect_phase other Running
+
+step "a removed share leaves with the next container, and the folder stays as it is"
+case "$($H share remove web --workspace)" in *"habitat env rebuild web"*) ;; *) fail "removing a mounted share did not say it is still mounted";; esac
+case "$($H share list web)" in *"1 removed share"*) ;; *) fail "share list does not mention the removed share that is still mounted";; esac
+$H env rebuild web >/dev/null
+[ "$(inside cat /workspace/web/file)" = w ] || fail "the environment's own workspace did not come back"
+[ "$(cat "$SHARE/project/out.txt")" = agent ] || fail "removing a share changed the folder"
+[ "$(binds "$ENV" | wc -w | tr -d ' ')" = 1 ] || fail "mounts after the removal: $(binds "$ENV")"
+
 step "bad requests are refused with a reason"
 expect_fail "already exists" $H env create web
 expect_fail "not valid" $H env create Bad_Name
@@ -461,6 +528,8 @@ $H env delete web --yes >/dev/null
 if docker inspect "$ENV" >/dev/null 2>&1; then fail "delete left the container"; fi
 if docker exec "$RUN" test -e "/data/environments/$id"; then fail "delete left the data"; fi
 expect_fail "no environment named" $H env show web
+# It still had the notes folder shared.
+[ "$(cat "$SHARE/notes/a.txt")" = from-host ] || fail "deleting an environment touched a folder shared with it"
 docker exec "$OTHER" true || fail "deleting web affected other"
 $H env list
 
