@@ -115,6 +115,13 @@ func (c *Client) RemoveSession(ctx context.Context, name, session string) (Sessi
 	return v, c.do(ctx, http.MethodDelete, "/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session), nil, &v)
 }
 
+// UpgradeSession moves an agent session to the version it should run, and
+// returns the session that replaced it.
+func (c *Client) UpgradeSession(ctx context.Context, name, session string) (Session, error) {
+	var v Session
+	return v, c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session)+"/upgrade", nil, &v)
+}
+
 // Attach connects to a session's terminal. ctx bounds only the connecting.
 func (c *Client) Attach(ctx context.Context, name, session string) (stream.Conn, error) {
 	return c.stream(ctx, "/v1/environments/"+url.PathEscape(name)+"/sessions/"+url.PathEscape(session)+"/attach")

@@ -135,6 +135,7 @@ func (m *Manager) sessionsOf(ctx context.Context, e store.Environment) ([]api.Se
 			out = append(out, v)
 		}
 	}
+	m.noteUpgrades(&e, list, out)
 	return out, nil
 }
 
@@ -207,6 +208,19 @@ func sessionFromHelper(env string, s helper.Session) (api.Session, bool) {
 	}
 	if sessionName.MatchString(s.Name) {
 		out.Name = s.Name
+	}
+	if s.Kind == AgentClaudeCode {
+		out.Conversation, out.AgentVersion = conversationOf(s.Argv)
+		// What the agent says about itself, when it has said something
+		// that has the form it must have.
+		if a := s.Activity; a != nil && s.State == helper.SessionRunning && timestamp(a.At) != "" && helper.ValidActivity(a.State) {
+			out.Activity, out.ActivitySince = a.State, a.At
+			// The conversation it is in now, which is another one after
+			// /clear or /resume.
+			if id := strings.ToLower(a.Conversation); conversationID.MatchString(id) {
+				out.Conversation = id
+			}
+		}
 	}
 	if s.State == helper.SessionEnded {
 		out.ExitCode = min(max(s.ExitCode, 0), 255)

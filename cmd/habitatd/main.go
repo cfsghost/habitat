@@ -133,7 +133,13 @@ func serve() error {
 		ClaudeCode:  agents,
 	}, st, docker, helper.Sockets{}, log)
 	// Bring Environments back to their desired state without delaying the API.
-	go envs.Reconcile(ctx)
+	// Then move agent sessions to the version they should run, as they
+	// become idle. Not before every Environment is where it should be:
+	// what one of them runs is not known until then.
+	go func() {
+		envs.Reconcile(ctx)
+		envs.Upgrade(ctx)
+	}()
 
 	srv := &api.Server{Store: st, Docker: docker, Environments: envs, Log: log}
 	return srv.Serve(ctx, env("HABITAT_SOCKET", api.DefaultSocket))

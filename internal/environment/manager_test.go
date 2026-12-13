@@ -236,11 +236,13 @@ type fakeHelper struct {
 	err    error
 
 	sessions map[string][]helper.Session // by socket
+	ids      map[string]int              // the last session ID given out, by socket
 	started  []helper.SessionRequest
 	far      stream.Conn // the helper's end of the last attached stream
 
-	removals  int  // requests to remove a session
-	oldHelper bool // answers removals as a helper from before Outcome
+	refuse    string // a session whose program has this in its path does not start
+	removals  int    // requests to remove a session
+	oldHelper bool   // answers removals as a helper from before Outcome
 
 	// When set, a session start says so on entered and waits for release.
 	entered, release chan struct{}
@@ -1178,13 +1180,20 @@ func (h *fakeHelper) StartSession(_ context.Context, socket string, req helper.S
 		h.entered <- struct{}{}
 		<-h.release
 	}
+	if h.refuse != "" && len(req.Argv) > 0 && strings.Contains(req.Argv[0], h.refuse) {
+		return helper.Session{}, fmt.Errorf("%w: cannot run it", helper.ErrRefused)
+	}
 	h.started = append(h.started, req)
+	if h.ids == nil {
+		h.ids = map[string]int{}
+	}
+	h.ids[socket]++
 	argv := req.Argv
 	if len(argv) == 0 {
 		argv = []string{"/bin/bash", "-l"}
 	}
 	s := helper.Session{
-		ID: fmt.Sprint(len(h.sessions[socket]) + 1), Name: req.Name, Kind: req.Kind, Argv: argv,
+		ID: fmt.Sprint(h.ids[socket]), Name: req.Name, Kind: req.Kind, Argv: argv, Term: req.Term,
 		State: helper.SessionRunning, StartedAt: "2026-01-02T03:04:05Z",
 	}
 	if h.sessions == nil {
@@ -1198,7 +1207,7 @@ func (h *fakeHelper) Sessions(_ context.Context, socket string) ([]helper.Sessio
 	if h.silent || !h.alive(socket) {
 		return nil, helper.ErrUnreachable
 	}
-	return h.sessions[socket], nil
+	return append([]helper.Session{}, h.sessions[socket]...), nil
 }
 
 func (h *fakeHelper) find(socket, ref string) (int, error) {
@@ -1301,7 +1310,7 @@ func TestSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.hp.oldHelper = true
-	if gone, err := fx.m.SessionRemove(ctx, "web", "1"); err != nil || gone.Outcome != "" || fx.hp.removals != 2 {
+	if gone, err := fx.m.SessionRemove(ctx, "web", "2"); err != nil || gone.Outcome != "" || fx.hp.removals != 2 {
 		t.Errorf("%+v, %v", gone, err)
 	}
 }

@@ -108,6 +108,10 @@ type Config struct {
 	// ClaudeCode holds the installed versions of Claude Code. Without it no
 	// agent session can be started.
 	ClaudeCode *claudecode.Store
+	// UpgradeInterval is the pause between two looks at the agent sessions
+	// that still run another version than they should. 0 means
+	// DefaultUpgradeInterval.
+	UpgradeInterval time.Duration
 }
 
 // DefaultHelperWait is how long a new container's helper gets to answer.
@@ -133,6 +137,11 @@ type Manager struct {
 	// agents is held for reading while an agent session starts and for
 	// writing while a version is removed.
 	agents sync.RWMutex
+	// arriving is held for reading while a version is installed and made
+	// the default, and for writing while unused versions are removed.
+	arriving sync.RWMutex
+	// upgrade is sent to when agent sessions may have fallen behind.
+	upgrade chan struct{}
 
 	// login is held while a login runs: one at a time.
 	login sync.Mutex
@@ -146,7 +155,7 @@ type Manager struct {
 
 // NewManager returns a Manager.
 func NewManager(cfg Config, st *store.Store, rt Runtime, hp Helper, log *slog.Logger) *Manager {
-	return &Manager{cfg: cfg, st: st, rt: rt, hp: hp, log: log, locks: map[string]*sync.Mutex{}}
+	return &Manager{cfg: cfg, st: st, rt: rt, hp: hp, log: log, locks: map[string]*sync.Mutex{}, upgrade: make(chan struct{}, 1)}
 }
 
 // --- public operations -------------------------------------------------

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"sync"
@@ -38,14 +39,18 @@ type sessions struct {
 	mu   sync.Mutex
 	next int
 	all  []*session // oldest first
+	// dir holds one file for each session, in which an agent's hooks write
+	// what it is doing. It is made when the first session starts.
+	dir string
 }
 
 // session is one program on a terminal of its own.
 type session struct {
-	marker string
-	cmd    *exec.Cmd
-	tty    *os.File // the helper's end of the terminal
-	ended  chan struct{}
+	marker   string
+	activity string // the file the session's activity is written to, or ""
+	cmd      *exec.Cmd
+	tty      *os.File // the helper's end of the terminal
+	ended    chan struct{}
 
 	// sig is held to send a signal to the session's processes. over is set,
 	// under it, once the program has been collected: from then on its PID
@@ -61,6 +66,7 @@ type session struct {
 	// how keys are reported. A terminal that attaches does not see it.
 	before  termstate.Tracker
 	clients map[*terminal]struct{}
+	keys    keys // what is sent to the terminal, as far as it is typing
 }
 
 // terminal is one attached user.
@@ -135,6 +141,16 @@ func (ss *sessions) start(req SessionRequest) (Session, error) {
 		s.cmd.Env = append(s.cmd.Env, k+"="+v)
 	}
 	s.cmd.Env = append(s.cmd.Env, "TERM="+term, s.marker)
+	// Without the directory the session runs all the same, and says nothing
+	// about what it does.
+	if ss.dir == "" {
+		ss.dir, _ = os.MkdirTemp("", "habitat-sessions-")
+	}
+	if ss.dir != "" {
+		s.activity = filepath.Join(ss.dir, id)
+		os.Remove(s.activity) // of an earlier helper in this container
+		s.cmd.Env = append(s.cmd.Env, ActivityVar+"="+s.activity)
+	}
 	// The program becomes the leader of a new session with this terminal as
 	// its controlling terminal, as under a terminal emulator.
 	tty, err := pty.StartWithSize(s.cmd, size)
@@ -143,7 +159,7 @@ func (ss *sessions) start(req SessionRequest) (Session, error) {
 	}
 	s.tty = tty
 	s.info = Session{
-		ID: id, Name: req.Name, Kind: req.Kind, Argv: argv, State: SessionRunning,
+		ID: id, Name: req.Name, Kind: req.Kind, Argv: argv, Term: term, State: SessionRunning,
 		PID: s.cmd.Process.Pid, StartedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	ss.next++
@@ -180,7 +196,7 @@ func (ss *sessions) list() []Session {
 	defer ss.mu.Unlock()
 	out := make([]Session, 0, len(ss.all))
 	for _, s := range ss.all {
-		out = append(out, s.snapshot())
+		out = append(out, s.report())
 	}
 	return out
 }
@@ -259,6 +275,23 @@ func (s *session) snapshot() Session {
 	return info
 }
 
+// report is snapshot with what the agent in the session says about itself,
+// and what is needed to judge that, for the list of sessions.
+func (s *session) report() Session {
+	info := s.snapshot()
+	if s.activity == "" || info.State != SessionRunning {
+		return info
+	}
+	info.Activity = readActivity(s.activity)
+	if a := info.Activity; a != nil && a.State == ActivityInterrupted && a.Prompted != "" {
+		since, _ := time.Parse(time.RFC3339Nano, a.Prompted)
+		if n, err := startedSince(s.marker, s.cmd.Process.Pid, since); err == nil {
+			info.Late = &n
+		}
+	}
+	return info
+}
+
 // run follows the session to its end.
 func (s *session) run() {
 	read := make(chan struct{})
@@ -297,6 +330,9 @@ func (s *session) run() {
 		s.cmd.Wait()
 	}
 	killMarked(s.marker)
+	if s.activity != "" {
+		os.Remove(s.activity)
+	}
 	s.tty.Close()
 	select {
 	case <-read:
@@ -320,6 +356,7 @@ func (s *session) run() {
 func (s *session) output(p []byte) {
 	chunk := bytes.Clone(p)
 	s.mu.Lock()
+	s.info.Output = time.Now().UTC().Format(time.RFC3339Nano)
 	s.recent = append(s.recent, chunk...)
 	if over := len(s.recent) - ReplaySize; over > 0 {
 		s.before.Write(s.recent[:over])
@@ -498,6 +535,10 @@ func (s *session) attach(ctx context.Context, conn stream.Conn) {
 				select {
 				case <-s.ended:
 				default:
+					s.mu.Lock()
+					s.keys.feed(f.Data)
+					s.info.Draft = s.keys.draft
+					s.mu.Unlock()
 					s.tty.Write(f.Data)
 				}
 			case stream.Resize:

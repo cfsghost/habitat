@@ -152,6 +152,26 @@ type Session struct {
 	EndedAt   string `json:"endedAt,omitempty"`
 	// Attached is how many terminals are connected right now.
 	Attached int `json:"attached"`
+	// Conversation is the ID of the agent's conversation the session was
+	// started as, and AgentVersion the version of the agent that runs it.
+	// They are set for agent sessions, and are empty when the session's
+	// command line does not say.
+	Conversation string `json:"conversation,omitempty"`
+	AgentVersion string `json:"agentVersion,omitempty"`
+	// Activity is what a running agent last said it is doing: "idle"
+	// (waiting for the user), "busy" or "finished" (a turn just ended), and
+	// ActivitySince when it said so. Empty when it has said nothing.
+	Activity      string `json:"activity,omitempty"`
+	ActivitySince string `json:"activitySince,omitempty"`
+	// UpgradeTo is, for an agent session that runs another version than
+	// it should, the version it is to be moved to, and UpgradeWait why it
+	// has not been yet; empty when it is moved at the next look.
+	UpgradeTo   string `json:"upgradeTo,omitempty"`
+	UpgradeWait string `json:"upgradeWait,omitempty"`
+	// UpgradeNever says that the session cannot be moved, not even by hand:
+	// it would come back as another session. It keeps its version until it
+	// ends.
+	UpgradeNever bool `json:"upgradeNever,omitempty"`
 	// Outcome is set in the answer to a removal: "stopped" when the session
 	// ran, was ended and is no longer listed, "removed" when it had ended
 	// and is no longer listed. It is empty when the Environment's helper is

@@ -54,6 +54,8 @@ type Environments interface {
 	SessionStart(ctx context.Context, name string, req SessionRequest) (Session, error)
 	// SessionRemove ends a session if it runs and takes it off the list.
 	SessionRemove(ctx context.Context, name, session string) (Session, error)
+	// SessionUpgrade moves an agent session to the version it should run.
+	SessionUpgrade(ctx context.Context, name, session string) (Session, error)
 	// SessionAttach connects to a session's terminal. ctx bounds only the
 	// connecting.
 	SessionAttach(ctx context.Context, name, session string) (stream.Conn, error)
@@ -110,6 +112,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/environments/{name}/sessions", s.handleSessionStart)
 	mux.HandleFunc("DELETE /v1/environments/{name}/sessions/{session}", s.handleSessionRemove)
 	mux.HandleFunc("GET /v1/environments/{name}/sessions/{session}/attach", s.handleSessionAttach)
+	mux.HandleFunc("POST /v1/environments/{name}/sessions/{session}/upgrade", s.handleSessionUpgrade)
 	mux.HandleFunc("POST /v1/environments/{name}/{action}", s.handleEnvAction)
 	mux.HandleFunc("GET /v1/agents/{agent}/versions", s.handleAgentVersions)
 	mux.HandleFunc("POST /v1/agents/{agent}/versions", s.handleAgentInstall)
@@ -240,6 +243,15 @@ func (s *Server) handleSessionStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) handleSessionUpgrade(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.Environments.SessionUpgrade(r.Context(), r.PathValue("name"), r.PathValue("session"))
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
 }
 
 func (s *Server) handleSessionRemove(w http.ResponseWriter, r *http.Request) {

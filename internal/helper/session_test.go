@@ -649,3 +649,192 @@ func TestStatusLineOfARefusalIsNotPassedOn(t *testing.T) {
 		t.Errorf("attach: %d bytes: %q", len(fmt.Sprint(err)), err)
 	}
 }
+
+// What Claude Code gives its hooks becomes the session's activity.
+func TestRecordHook(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "1")
+	at := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	for i, tc := range []struct {
+		in    string
+		state string // "" when nothing is to change
+		conv  string
+		tasks int
+	}{
+		{`{"hook_event_name":"SessionStart","session_id":"abc-1","source":"startup"}`, ActivityIdle, "abc-1", 0},
+		{`{"hook_event_name":"Notification","notification_type":"idle_prompt","session_id":"abc-1"}`, "", "", 0},
+		{`{"hook_event_name":"UserPromptSubmit","session_id":"abc-1","prompt":"hi"}`, ActivityBusy, "abc-1", 0},
+		{`{"hook_event_name":"PreToolUse","session_id":"abc-1"}`, "", "", 0},
+		// Compacting is not the end of the work.
+		{`{"hook_event_name":"SessionStart","session_id":"abc-1","source":"compact"}`, ActivityBusy, "abc-1", 0},
+		{`{"hook_event_name":"Stop","session_id":"abc-1","background_tasks":[],"session_crons":[]}`, ActivityFinished, "abc-1", 0},
+		{`{"hook_event_name":"Notification","notification_type":"permission_prompt","session_id":"abc-1"}`, "", "", 0},
+		{`{"hook_event_name":"Notification","notification_type":"idle_prompt","session_id":"abc-1"}`, ActivityIdle, "abc-1", 0},
+		{`{"hook_event_name":"UserPromptSubmit","session_id":"abc-1"}`, ActivityBusy, "abc-1", 0},
+		{`{"hook_event_name":"Stop","session_id":"abc-1","last_assistant_message":"` + strings.Repeat("x", 200<<10) + `","background_tasks":[{"id":"b1","type":"shell","command":"npm test"},{"id":"b2"}],"session_crons":[{"id":"c1"}]}`, ActivityWaiting, "abc-1", 2},
+		// It does not know about commands in the background.
+		{`{"hook_event_name":"Notification","notification_type":"idle_prompt","session_id":"abc-1"}`, "", "", 0},
+		{`{"hook_event_name":"Interrupt","session_id":"x y"}`, ActivityInterrupted, "abc-1", 0},
+		{`{"hook_event_name":"Notification","notification_type":"idle_prompt"}`, "", "", 0},
+		{`{"hook_event_name":"StopFailure","session_id":"DEF-2"}`, ActivityInterrupted, "DEF-2", 0},
+		{`not json`, "", "", 0},
+	} {
+		before, _ := os.ReadFile(file)
+		now := at.Add(time.Duration(i) * time.Second)
+		err := RecordHook(strings.NewReader(tc.in), file, now)
+		after, _ := os.ReadFile(file)
+		if tc.state == "" {
+			if string(before) != string(after) {
+				t.Errorf("%.80s: changed the file", tc.in)
+			}
+			continue
+		}
+		a := readActivity(file)
+		since := now
+		if strings.Contains(tc.in, "compact") {
+			since = at.Add(2 * time.Second) // when it began working
+		}
+		if err != nil || a == nil || a.State != tc.state || a.Conversation != tc.conv || a.Tasks != tc.tasks || a.At != since.Format(time.RFC3339Nano) {
+			t.Errorf("%.80s: %+v, %v", tc.in, a, err)
+			continue
+		}
+		// The first prompt is remembered, and the last.
+		if i >= 2 && a.Prompted != at.Add(2*time.Second).Format(time.RFC3339Nano) || (i >= 8 && a.Submitted != at.Add(8*time.Second).Format(time.RFC3339Nano)) {
+			t.Errorf("%.80s: prompts %+v", tc.in, a)
+		}
+		if tc.state == ActivityWaiting && a.Crons != 1 {
+			t.Errorf("%+v", a)
+		}
+	}
+	// Nothing of a command is kept.
+	if data, _ := os.ReadFile(file); strings.Contains(string(data), "npm") {
+		t.Errorf("kept a command: %s", data)
+	}
+	// A file that says something else says nothing.
+	for _, content := range []string{"", "{", `{"state":"asleep","at":"2026-12-13T10:00:00Z"}`, `{"state":"idle","at":"soon"}`, `{"state":"idle","at":"2026-12-13T10:00:00Z"}` + strings.Repeat(" ", maxActivity)} {
+		os.WriteFile(file, []byte(content), 0o600)
+		if a := readActivity(file); a != nil && len(content) < maxActivity {
+			t.Errorf("%q: %+v", content, a)
+		}
+	}
+	if readActivity(filepath.Dir(file)) != nil || readActivity(file+"-missing") != nil {
+		t.Error("read something that is not a file")
+	}
+	// Nor a link, nor a pipe, which would keep the list waiting.
+	os.WriteFile(file, []byte(`{"state":"idle","at":"2026-12-13T10:00:00Z"}`), 0o600)
+	link, pipe := file+"-link", file+"-pipe"
+	os.Symlink(file, link)
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool)
+	go func() { done <- readActivity(link) == nil && readActivity(pipe) == nil }()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Error("read through a link or a pipe")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waited for a pipe")
+	}
+}
+
+// A session is told where to say what it does, and the list passes it on.
+func TestSessionActivity(t *testing.T) {
+	c := NewClient(serve(t))
+	s, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"sh", "-c",
+		`printf '{"state":"busy","conversation":"abc-1","at":"2026-12-13T10:00:00Z"}' > "$` + ActivityVar + `"; echo written; sleep 300`}})
+	if err != nil || s.Activity != nil {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	attach(t, c, "1").waitFor("written")
+	list, err := c.Sessions(bg)
+	if err != nil || len(list) != 1 || list[0].Activity == nil || *list[0].Activity != (Activity{State: ActivityBusy, Conversation: "abc-1", At: "2026-12-13T10:00:00Z"}) {
+		t.Fatalf("%+v, %v", list, err)
+	}
+	// A second session has a file of its own.
+	if _, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"sleep", "300"}}); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = c.Sessions(bg); len(list) != 2 || list[1].Activity != nil {
+		t.Fatalf("%+v", list)
+	}
+}
+
+// Text that Enter has not sent is a draft; the rest of what reaches a
+// terminal is not.
+func TestDraft(t *testing.T) {
+	for _, tc := range []struct {
+		in    []string // written one after another
+		draft bool
+	}{
+		{[]string{"a"}, true},
+		{[]string{"中"}, true},
+		{[]string{"hello\r"}, false},
+		{[]string{"hello", "\r"}, false},
+		{[]string{"\rhello"}, true},
+		{[]string{"hello\n"}, true},   // Ctrl+J: a new line
+		{[]string{"hello\\\r"}, true}, // a backslash and Enter: a new line
+		{[]string{"hello\\", "\r"}, true},
+		{[]string{"a\\b\r"}, false},
+		{[]string{"\r"}, false},
+		{[]string{"\x7f\t\x03"}, false},
+		{[]string{"\x1b"}, false},
+		{[]string{"\x1b[A\x1b[B\x1bOP"}, false},         // arrows, F1
+		{[]string{"\x1b[I\x1b[O"}, false},               // focus
+		{[]string{"\x1b[<0;12;5M\x1b[<0;12;5m"}, false}, // SGR mouse
+		{[]string{"\x1b[M !!"}, false},                  // X10 mouse
+		{[]string{"\x1b[M", " a"}, false},               // split
+		{[]string{"\x1b]11;rgb:0000/0000/0000\x1b\\"}, false},
+		{[]string{"\x1b]11;rgb:00", "00/0000/0000\x07"}, false},
+		{[]string{"\x1bP>|kitty(0.40)\x1b\\"}, false},
+		{[]string{"\x1b[?1u\x1b[12;40R\x1b[?62;22c"}, false}, // answers
+		{[]string{"\x1bf"}, false},                           // Alt+f
+		{[]string{"\x1b[97u"}, true},                         // a
+		{[]string{"\x1b[97;2u"}, true},                       // Shift+a
+		{[]string{"\x1b[97;5u"}, false},                      // Ctrl+a
+		{[]string{"\x1b[97;1:3u"}, true},                     // a released
+		{[]string{"\x1b[27u\x1b[127u\x1b[57399u"}, false},
+		{[]string{"\x1b[97u\x1b[13u"}, false},       // a, Enter
+		{[]string{"\x1b[97u\x1b[13;65u"}, false},    // with Caps Lock
+		{[]string{"\x1b[97u\x1b[13;2u"}, true},      // Shift+Enter: a new line
+		{[]string{"a\x1b\r"}, true},                 // Alt+Enter: a new line
+		{[]string{"\x1b[200~hello\x1b[201~"}, true}, // pasted
+		{[]string{"\x1b[200~a\rb\x1b[201~"}, true},  // with a line break
+		{[]string{"\x1b[200~a\x1b[201~\r"}, false},
+		{[]string{"\x1b[", "A"}, false},
+		{[]string{"\x1b[A", "b"}, true},
+	} {
+		var k keys
+		for _, p := range tc.in {
+			k.feed([]byte(p))
+		}
+		if k.draft != tc.draft {
+			t.Errorf("%q: %v", tc.in, k.draft)
+		}
+	}
+}
+
+// A draft and what is shown are reported with the session.
+func TestSessionDraftAndOutput(t *testing.T) {
+	c := NewClient(serve(t))
+	if _, err := c.StartSession(bg, SessionRequest{Kind: "command", Argv: []string{"cat"}}); err != nil {
+		t.Fatal(err)
+	}
+	a := attach(t, c, "1")
+	a.typeIn("\x1b[A")
+	a.waitFor("^[[A") // echoed, so it was handled
+	list, _ := c.Sessions(bg)
+	if len(list) != 1 || list[0].Draft {
+		t.Fatalf("%+v", list)
+	}
+	a.typeIn("hello")
+	a.waitFor("hello")
+	if list, _ = c.Sessions(bg); len(list) != 1 || !list[0].Draft || list[0].Output == "" {
+		t.Fatalf("%+v", list)
+	}
+	a.typeIn("\r")
+	a.waitFor("hello\r\n\x1b[Ahello") // and cat wrote the line back
+	if list, _ = c.Sessions(bg); len(list) != 1 || list[0].Draft {
+		t.Fatalf("%+v", list)
+	}
+}

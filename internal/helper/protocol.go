@@ -130,8 +130,22 @@ type Session struct {
 	Signal    string `json:"signal,omitempty"`
 	StartedAt string `json:"startedAt"`
 	EndedAt   string `json:"endedAt,omitempty"`
+	// Term is the terminal type the session was started with.
+	Term string `json:"term,omitempty"`
 	// Attached is how many terminals are connected right now.
 	Attached int `json:"attached"`
+	// Activity is what an agent in a running session last said about
+	// itself, or nil when it has said nothing.
+	Activity *Activity `json:"activity,omitempty"`
+	// Draft says that text was typed into the session that Enter has not
+	// sent since. Output is when the program last wrote to its terminal;
+	// empty when never.
+	Draft  bool   `json:"draft,omitempty"`
+	Output string `json:"output,omitempty"`
+	// Late is, for an agent whose last turn was interrupted, how many of
+	// the session's processes started after its first prompt and still
+	// run; nil when that is not known.
+	Late *int `json:"late,omitempty"`
 	// Outcome is set in the answer to a removal, and says what that request
 	// did. A helper built before this field existed leaves it empty; such a
 	// helper ended a running session and kept it listed.

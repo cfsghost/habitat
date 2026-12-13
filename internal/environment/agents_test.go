@@ -2,6 +2,7 @@ package environment
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -68,7 +69,7 @@ agents:
 		t.Fatalf("%+v, %v", s, err)
 	}
 	got := fx.hp.started[0]
-	if want := []string{"/opt/agents/claude-code/2.1.200/claude", "--name", "plain", "--continue"}; !reflect.DeepEqual(got.Argv, want) {
+	if want := []string{"/opt/agents/claude-code/2.1.200/claude", "--name", "plain", "--settings", activityHooks, "--continue"}; !reflect.DeepEqual(got.Argv, want) {
 		t.Errorf("argv %q", got.Argv)
 	}
 	// The program never tries to replace itself, and uses the shared
@@ -121,7 +122,7 @@ agents:
 	if _, err := fx.m.SessionStart(ctx, "pinned", api.SessionRequest{Agent: AgentClaudeCode, Argv: []string{"--continue"}}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"/opt/agents/claude-code/2.1.100/claude", "--permission-mode", "acceptEdits", "--model", "opus", "--name", "pinned", "--verbose", "--continue"}
+	want := []string{"/opt/agents/claude-code/2.1.100/claude", "--permission-mode", "acceptEdits", "--model", "opus", "--name", "pinned", "--settings", activityHooks, "--verbose", "--continue"}
 	if got := fx.hp.started[1].Argv; !reflect.DeepEqual(got, want) {
 		t.Errorf("argv %q", got)
 	}
@@ -342,6 +343,119 @@ func TestAgentSessionName(t *testing.T) {
 		{"--rc", "--", "--name", "x"}, {"--", "--name", "x"}, {"--", "-n"}} {
 		if namesSession(args) {
 			t.Errorf("%q", args)
+		}
+	}
+}
+
+// A Claude Code session gets a conversation ID from Habitat unless the
+// user said which conversation it is, and the list says which it is.
+func TestConversationID(t *testing.T) {
+	ctx := context.Background()
+	fx := setup(t)
+	fx.create(t, "name: plain\n")
+	fx.install(t, "2.1.200")
+	if _, err := fx.m.AgentSetDefault(ctx, AgentClaudeCode, "2.1.200"); err != nil {
+		t.Fatal(err)
+	}
+	const made = "11111111-2222-4333-8444-555555555555"
+	const own = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	old := newConversationID
+	newConversationID = func() (string, error) { return made, nil }
+	defer func() { newConversationID = old }()
+
+	for i, tc := range []struct {
+		args         []string
+		argv         []string // after the program
+		conversation string
+	}{
+		{nil, []string{"--name", "plain", "--session-id", made, "--settings", activityHooks}, made},
+		{[]string{"--verbose"}, []string{"--name", "plain", "--session-id", made, "--settings", activityHooks, "--verbose"}, made},
+		{[]string{"--session-id", own}, []string{"--name", "plain", "--settings", activityHooks, "--session-id", own}, own},
+		{[]string{"--resume=" + strings.ToUpper(own)}, []string{"--name", "plain", "--settings", activityHooks, "--resume=" + strings.ToUpper(own)}, own},
+		{[]string{"-r", own, "--fork-session"}, []string{"--name", "plain", "--settings", activityHooks, "-r", own, "--fork-session"}, ""},
+		{[]string{"--resume", "by-name"}, []string{"--name", "plain", "--settings", activityHooks, "--resume", "by-name"}, ""},
+		{[]string{"--continue"}, []string{"--name", "plain", "--settings", activityHooks, "--continue"}, ""},
+		{[]string{"--", "--resume"}, []string{"--name", "plain", "--session-id", made, "--settings", activityHooks, "--", "--resume"}, made},
+	} {
+		s, err := fx.m.SessionStart(ctx, "plain", api.SessionRequest{Agent: AgentClaudeCode, Argv: tc.args})
+		if err != nil {
+			t.Fatalf("%q: %v", tc.args, err)
+		}
+		if got := fx.hp.started[i].Argv[1:]; !reflect.DeepEqual(got, tc.argv) {
+			t.Errorf("%q: started with %q", tc.args, got)
+		}
+		if s.Conversation != tc.conversation || s.AgentVersion != "2.1.200" {
+			t.Errorf("%q: conversation %q, version %q", tc.args, s.Conversation, s.AgentVersion)
+		}
+	}
+	// The list says the same, and nothing about sessions that are not Claude Code.
+	if _, err := fx.m.SessionStart(ctx, "plain", api.SessionRequest{Argv: []string{"/opt/agents/claude-code/2.1.200/claude", "--session-id", own}}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := fx.m.Sessions(ctx, "plain")
+	if err != nil || len(list) != 9 {
+		t.Fatalf("%d sessions, %v", len(list), err)
+	}
+	if list[0].Conversation != made || list[0].AgentVersion != "2.1.200" || list[8].Conversation != "" || list[8].AgentVersion != "" {
+		t.Errorf("%+v, %+v", list[0], list[8])
+	}
+
+	// The IDs Habitat makes up are UUIDs, and no two are the same.
+	newConversationID = old
+	a, _ := newConversationID()
+	b, _ := newConversationID()
+	if !conversationID.MatchString(a) || !conversationID.MatchString(b) || a == b || a[14] != '4' {
+		t.Errorf("%q, %q", a, b)
+	}
+	// What the command line says comes from inside the Environment.
+	for _, argv := range [][]string{nil, {"claude"}, {"/opt/agents/claude-code/../x/claude", "--session-id", "x\x1b[2J"}, {"/opt/agents/claude-code/2.1.200/claude", "--session-id"}} {
+		if id, v := conversationOf(argv); id != "" || (v != "" && v != "2.1.200") {
+			t.Errorf("%q: %q, %q", argv, id, v)
+		}
+	}
+}
+
+// The hooks are passed unless the user passes settings of their own, and
+// what the agent says through them is reported, in the form it must have.
+func TestActivity(t *testing.T) {
+	var parsed struct {
+		Hooks map[string][]struct {
+			Matcher string
+			Hooks   []struct{ Type, Command string }
+		}
+	}
+	if err := json.Unmarshal([]byte(activityHooks), &parsed); err != nil || len(parsed.Hooks) != 6 {
+		t.Fatalf("%v: %s", err, activityHooks)
+	}
+	for event, list := range parsed.Hooks {
+		if len(list) != 1 || len(list[0].Hooks) != 1 || list[0].Hooks[0].Command != "/opt/habitat/helper claude-code hook" || (list[0].Matcher == "idle_prompt") != (event == "Notification") {
+			t.Errorf("%s: %+v", event, list)
+		}
+	}
+	if !hasFlag([]string{"--settings=x"}, "--settings") || !hasFlag([]string{"-v", "--settings", "x"}, "--settings") || hasFlag([]string{"--", "--settings"}, "--settings") {
+		t.Error("hasFlag")
+	}
+	const started = "11111111-2222-4333-8444-555555555555"
+	const now = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	argv := []string{"/opt/agents/claude-code/2.1.200/claude", "--session-id", started}
+	at := "2026-12-13T10:00:00Z"
+	for _, tc := range []struct {
+		kind, state        string
+		a                  *helper.Activity
+		activity, since, c string
+	}{
+		{AgentClaudeCode, helper.SessionRunning, nil, "", "", started},
+		{AgentClaudeCode, helper.SessionRunning, &helper.Activity{State: "busy", At: at}, "busy", at, started},
+		{AgentClaudeCode, helper.SessionRunning, &helper.Activity{State: "idle", At: at, Conversation: strings.ToUpper(now)}, "idle", at, now},
+		{AgentClaudeCode, helper.SessionRunning, &helper.Activity{State: "finished", At: at, Conversation: "not-an-id\x1b[2J"}, "finished", at, started},
+		{AgentClaudeCode, helper.SessionRunning, &helper.Activity{State: "idle\x1b[2J", At: at, Conversation: now}, "", "", started},
+		{AgentClaudeCode, helper.SessionRunning, &helper.Activity{State: "idle", At: "yesterday", Conversation: now}, "", "", started},
+		{AgentClaudeCode, helper.SessionEnded, &helper.Activity{State: "idle", At: at, Conversation: now}, "", "", started},
+		{SessionCommand, helper.SessionRunning, &helper.Activity{State: "idle", At: at, Conversation: now}, "", "", ""},
+	} {
+		s, ok := sessionFromHelper("e", helper.Session{ID: "1", Kind: tc.kind, State: tc.state, Argv: argv, Activity: tc.a})
+		if !ok || s.Activity != tc.activity || s.ActivitySince != tc.since || s.Conversation != tc.c {
+			t.Errorf("%+v: %+v", tc.a, s)
 		}
 	}
 }

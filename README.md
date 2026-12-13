@@ -167,6 +167,19 @@ habitat agent default 2.1.332        # the version Environments use unless their
 habitat agent remove 2.1.300         # refused while it is the default or runs in an Environment
 ```
 
+**Updating Claude Code** is one command: `habitat agent install --default` downloads the latest version and makes it the default. Sessions that already run are then moved to it by Habitat, one by one, each at a moment when that interrupts nothing:
+
+- Habitat looks right away and then every 30 seconds, for as long as a session is left on the old version.
+- A session is moved when no terminal is attached to it and Claude Code itself says it is waiting for you: it has been idle for a minute, or its last turn ended at least 5 minutes ago. On top of that, its screen has not changed for a minute, and nothing was typed into it that Enter has not sent.
+- A turn that left work in the background (a command, an agent, a `/loop`) holds the session back until a later turn ends without any. A turn that was interrupted (Esc) counts after 5 minutes, and only when nothing the session started after its first prompt still runs.
+- `habitat session list` shows what each session says in the `ACTIVITY` column (`idle`, `busy`, `finished`, `waiting`, `interrupted`), and under the table why each session that is still on the old version has not moved yet.
+- `habitat session upgrade web <session>` moves a session now, whatever it is doing.
+- Moving is: the session is ended and started again with the same name, the new version, and `--resume` with the ID of the conversation it was in. The conversation goes on where it was. Anything still running in the session ends.
+- A session you started with arguments of your own (anything after `--`) is not moved, because starting it again would repeat them, and one of them may be a prompt. It keeps its version until you end it. The same goes for a session that has said nothing about what it is doing.
+- When every session has moved, the version that was replaced is removed. A version is only ever removed this way if it was the default before: one you installed for later, or that a manifest names, stays.
+
+Environments whose manifest names a version keep that version.
+
 ### Signing in
 
 ```sh
@@ -189,6 +202,8 @@ habitat session start web --claude --name review --detach
 
 - Claude Code starts in the Environment's workspace, at the version and with the settings of the Environment's manifest.
 - **The session's name** is the Environment's (`blog`), or `blog-build` for a session started with `--name build`. It is passed to Claude Code as `--name`, which is what the Claude app is expected to show. If you pass `-- --name mine` yourself, yours is used.
+- **The conversation's ID** is chosen by Habitat and passed to Claude Code as `--session-id`. `habitat session list` shows it, next to the version of Claude Code that runs the session. To start a session that goes on with an earlier conversation: `habitat session start web --claude -- --resume <ID>`. If you pass `--session-id`, `--resume` or `--continue` yourself, Habitat adds nothing; the list then shows the ID only when your arguments name one. A conversation you switch to inside Claude Code (`/clear`, `/resume`) is followed: the list shows the one the session is in now.
+- **What it is doing** is reported by Claude Code itself, through hooks that Habitat passes with `--settings`; they run next to your own hooks and only note `idle`, `busy`, `finished`, `waiting` (work left in the background; only how many pieces, not what) or `interrupted` for `habitat session list`. If you pass `--settings` yourself, Habitat adds none, and the session reports nothing.
 - **Remote Control** is on by default, so a session can be continued from the Claude app on your phone. Habitat writes `remoteControlAtStartup: true` once, into Claude Code's shared `settings.json` when there is none, and never changes that file afterwards. To turn it off, change it there.
 - **Fullscreen rendering** is on by default too, written into that same first `settings.json` as `tui: "fullscreen"`, so Claude Code does not ask about it. To go back to the classic display, run `/tui default` in Claude Code; the choice is saved for every Environment.
 
@@ -305,6 +320,7 @@ Folders of your computer that you shared are not touched by any of this.
 | `session start <env> [--claude] [--name NAME] [--detach] [-- <arguments>]` | Start a shell, a command, or Claude Code |
 | `session list [--all] [<env>]` | List sessions |
 | `session attach <env> <session>`, `session stop <env> <session>` | Return to a session, or end it |
+| `session upgrade <env> <session>` | Move a Claude Code session to the version it should run, now |
 | `agent install [<version>\|latest\|stable] [--default]` | Download and verify Claude Code |
 | `agent list`, `agent default <version>`, `agent remove <version>` | Manage installed versions |
 | `agent login`, `agent status`, `agent logout` | The Claude login shared by all Environments |

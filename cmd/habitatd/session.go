@@ -24,6 +24,7 @@ const sessionUsage = `usage:
   habitat session list [--all] [<environment>]
   habitat session attach <environment> <session>
   habitat session stop <environment> <session>
+  habitat session upgrade <environment> <session>
 
 A session is a program on a terminal of its own in an environment: a shell
 unless a command is given. It keeps running when you leave it. <session> is
@@ -31,7 +32,10 @@ its ID or its name. While attached, press Ctrl-] and then d to leave the
 session running, and Ctrl-] twice to send a Ctrl-] to the program.
 
 With --claude the session runs Claude Code, at the version and with the
-settings of the environment's manifest, or at the default version.`
+settings of the environment's manifest, or at the default version. When
+another version becomes the one it should run, Habitat moves the session
+to it, in the same conversation, once it is idle and nobody is attached;
+session upgrade moves it now, whatever it is doing.`
 
 func ctlSession(c *api.Client, args []string) error {
 	if len(args) == 0 {
@@ -124,15 +128,52 @@ func ctlSession(c *api.Client, args []string) error {
 			defer fmt.Println("(" + more + ")")
 		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "ENVIRONMENT\tID\tNAME\tKIND\tSTATE\tATTACHED\tSTARTED\tCOMMAND")
+		// An agent's version and conversation are shown when there is an
+		// agent session to show them for.
+		agents := false
+		for _, s := range list {
+			agents = agents || s.AgentVersion != "" || s.Conversation != ""
+		}
+		head, dash := "", func(v string) string {
+			if v == "" {
+				return "-"
+			}
+			return v
+		}
+		if agents {
+			head = "AGENT VERSION\tACTIVITY\tCONVERSATION\t"
+		}
+		fmt.Fprintln(w, "ENVIRONMENT\tID\tNAME\tKIND\tSTATE\tATTACHED\tSTARTED\t"+head+"COMMAND")
 		for _, s := range list {
 			state := s.State
 			if s.State == helper.SessionEnded {
 				state = fmt.Sprintf("ended (%d)", s.ExitCode)
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", s.Environment, s.ID, s.Name, s.Kind, state, s.Attached, s.StartedAt, s.Command)
+			agent := ""
+			if agents {
+				agent = dash(s.AgentVersion) + "\t" + dash(s.Activity) + "\t" + dash(s.Conversation) + "\t"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s%s\n", s.Environment, s.ID, s.Name, s.Kind, state, s.Attached, s.StartedAt, agent, s.Command)
 		}
-		return w.Flush()
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		// Sessions that wait to be moved to another version, and why.
+		for _, s := range list {
+			if s.UpgradeTo == "" {
+				continue
+			}
+			if s.UpgradeNever {
+				fmt.Printf("Session %s in %s stays on its version of Claude Code, not %s: %s. To move it, end it and start it again with: habitat session start %s --claude -- --resume <conversation>\n", s.ID, s.Environment, s.UpgradeTo, s.UpgradeWait, s.Environment)
+				continue
+			}
+			why := "at the next look, within 30 seconds"
+			if s.UpgradeWait != "" {
+				why = "once it is idle; for now " + s.UpgradeWait
+			}
+			fmt.Printf("Session %s in %s moves to Claude Code %s %s. To move it now: habitat session upgrade %s %s\n", s.ID, s.Environment, s.UpgradeTo, why, s.Environment, s.ID)
+		}
+		return nil
 	case "attach":
 		if len(args) != 2 {
 			return errors.New("expected an environment name and a session\n" + sessionUsage)
@@ -147,6 +188,16 @@ func ctlSession(c *api.Client, args []string) error {
 			return err
 		}
 		fmt.Println(stopMessage(args[0], s))
+		return nil
+	case "upgrade":
+		if len(args) != 2 {
+			return errors.New("expected an environment name and a session\n" + sessionUsage)
+		}
+		s, err := c.UpgradeSession(ctx, args[0], args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Session %s in %s now runs Claude Code %s, in conversation %s. Attach with: habitat session attach %s %s\n", s.ID, args[0], s.AgentVersion, s.Conversation, args[0], s.ID)
 		return nil
 	default:
 		return fmt.Errorf("unknown session command %q\n%s", cmd, sessionUsage)

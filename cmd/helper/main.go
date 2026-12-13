@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/cfsghost/habitat/internal/claudecode/shared"
 	"github.com/cfsghost/habitat/internal/helper"
@@ -50,6 +51,16 @@ func main() {
 	case "claude-code":
 		// Run by Habitat, through the helper that serves, before an agent
 		// session starts.
+		if len(os.Args) == 3 && os.Args[2] == "hook" {
+			// Run by Claude Code as a hook, in a session Habitat started.
+			// It must never get in Claude Code's way: it prints nothing,
+			// because Claude Code adds what some hooks print to the
+			// conversation, and it does not fail.
+			if file := os.Getenv(helper.ActivityVar); file != "" {
+				helper.RecordHook(os.Stdin, file, time.Now())
+			}
+			return
+		}
 		if len(os.Args) < 3 || os.Args[2] != "trust" {
 			usage()
 		}
@@ -74,6 +85,6 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: helper serve --socket PATH | helper claude-code trust --config DIR --workspace PATH | helper version")
+	fmt.Fprintln(os.Stderr, "usage: helper serve --socket PATH | helper claude-code trust --config DIR --workspace PATH | helper claude-code hook | helper version")
 	os.Exit(2)
 }

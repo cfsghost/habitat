@@ -491,7 +491,68 @@ func (s *Store) SetDefault(version string) error {
 	if _, err := s.release(version); err != nil {
 		return err
 	}
-	return s.writeDefault(version)
+	before, _ := s.Default()
+	if err := s.writeDefault(version); err != nil {
+		return err
+	}
+	// The version it takes over from is no longer wanted for itself. Not
+	// knowing that costs disk space and nothing else.
+	retired := without(s.Retired(), version)
+	if before != "" && before != version {
+		retired = append(without(retired, before), before)
+	}
+	s.writeRetired(retired)
+	return nil
+}
+
+// retiredFile lists, one to a line, the versions that were the default and
+// were replaced by another.
+const retiredFile = "retired"
+
+// maxRetired bounds the list. The oldest entries go first.
+const maxRetired = 64
+
+// Retired returns the installed versions that were once the default and no
+// longer are. Nothing asked for them since, so they can go once nothing
+// runs them.
+func (s *Store) Retired() []string {
+	b, err := os.ReadFile(filepath.Join(s.Dir, retiredFile))
+	if err != nil || len(b) > 64<<10 {
+		return nil
+	}
+	def, _ := s.Default()
+	var out []string
+	for _, v := range strings.Fields(string(b)) {
+		if !ValidVersion(v) || v == def {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(s.Dir, v)); err != nil {
+			continue
+		}
+		out = append(without(out, v), v)
+	}
+	return out
+}
+
+func (s *Store) writeRetired(list []string) error {
+	if len(list) > maxRetired {
+		list = list[len(list)-maxRetired:]
+	}
+	tmp := filepath.Join(s.Dir, ".tmp-retired-"+random())
+	if err := os.WriteFile(tmp, []byte(strings.Join(list, "\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(s.Dir, retiredFile))
+}
+
+func without(list []string, version string) []string {
+	out := []string{}
+	for _, v := range list {
+		if v != version {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func (s *Store) writeDefault(version string) error {

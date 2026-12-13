@@ -336,9 +336,48 @@ case "\$1 \$2" in
   echo yes > "\$login"; echo "Login successful"; exit 0;;
 "auth logout") rm -f "\$login"; exit 0;;
 esac
-printf 'version=$v args=%s updates=%s\\n' "\$*" "\$DISABLE_UPDATES" > claude-ran
+# The settings Habitat passes are kept apart, and its hooks are run as Claude
+# Code runs them: one when it starts, one when a prompt is sent (which is
+# when the file claude-prompt appears) and one when the turn ends (when the
+# file goes away), which says a command runs on in the background when the
+# file claude-bg is there.
+args= conv= settings=
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+  --settings) settings=\$2; shift;;
+  --session-id) conv=\$2; args="\$args \$1 \$2"; shift;;
+  --resume) conv=\$2; args="\$args \$1 \$2"; shift;;
+  *) args="\$args \$1";;
+  esac
+  shift
+done
+args=\${args# }
+hook() {
+  case "\$settings" in *'/opt/habitat/helper claude-code hook'*) ;; *) return;; esac
+  printf '{"hook_event_name":"%s","session_id":"%s"%s}' "\$1" "\$conv" "\$2" | /opt/habitat/helper claude-code hook
+}
+printf '%s' "\$settings" > claude-settings
+hook SessionStart
+printf 'version=$v args=%s updates=%s\\n' "\$args" "\$DISABLE_UPDATES" > claude-ran
 printf 'config=%s prefix=%s\\n' "\$CLAUDE_CONFIG_DIR" "\$CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX" > claude-env
-exec sleep 600
+was=
+while sleep 0.2; do
+  # And it can say that it has been idle for a long time.
+  if [ -f claude-idle ]; then
+    printf '{"state":"idle","conversation":"%s","at":"2020-01-01T00:00:00Z"}' "\$conv" > "\$HABITAT_SESSION_ACTIVITY"
+    rm claude-idle
+  fi
+  if [ -f claude-prompt ]; then now=busy; else now=quiet; fi
+  [ "\$now" != "\$was" ] || continue
+  if [ \$now = busy ]; then
+    hook UserPromptSubmit
+  elif [ -n "\$was" ] && [ -f claude-bg ]; then
+    hook Stop ',"background_tasks":[{"id":"b1","type":"shell","command":"npm test"}],"session_crons":[]'
+  elif [ -n "\$was" ]; then
+    hook Stop ',"background_tasks":[],"session_crons":[]'
+  fi
+  was=\$now
+done
 EOF2
   record $v
 done
@@ -363,7 +402,22 @@ printf 'name: tuned\nagents:\n  - type: claude-code\n    version: 9.9.2\n    per
 $H env create -f "$m" >/dev/null
 rm -f "$m"
 $H session start tuned --claude --name cc --detach >/dev/null
-[ "$(ran tuned)" = "version=9.9.2 args=--permission-mode plan --model opus --name tuned-cc --verbose updates=1" ] || fail "started as: $(ran tuned)"
+# A new conversation gets an ID from Habitat, and the list says which.
+ran tuned | grep -Eq '^version=9\.9\.2 args=--permission-mode plan --model opus --name tuned-cc --session-id [0-9a-f-]{36} --verbose updates=1$' || fail "started as: $(ran tuned)"
+conv=$(ran tuned | sed 's/.*--session-id \([0-9a-f-]*\).*/\1/')
+$H session list tuned | grep -q "9\.9\.2  *idle  *$conv" || fail "the list does not show the version, the activity and the conversation: $($H session list tuned)"
+# What Claude Code says through the hooks Habitat gave it is what the list says.
+$H env exec tuned -- cat claude-settings | grep -q '"Notification":\[{"hooks":\[{"command":"/opt/habitat/helper claude-code hook"' || fail "the hooks were not passed: $($H env exec tuned -- cat claude-settings)"
+activity() { # activity <environment> <state> [session]: wait for the session, cc by default, to say so
+  i=0
+  until $H session list "$1" | grep -q " ${3:-cc}  *claude-code .*  $2  "; do
+    i=$((i+1)); [ $i -lt 50 ] || fail "$1 is not $2: $($H session list "$1")"; sleep 0.1
+  done
+}
+$H env exec tuned -- touch claude-prompt
+activity tuned busy
+$H env exec tuned -- rm claude-prompt
+activity tuned finished
 expect_fail "default version" $H agent remove 9.9.1
 $H session stop tuned cc >/dev/null
 $H session stop web cc >/dev/null
@@ -381,6 +435,45 @@ i=0; until inside test -S /tmp/stand-in.sock; do i=$((i+1)); [ $i -lt 50 ] || fa
 expect_fail "is running in an environment" $H agent remove 9.9.3
 $H session stop web byhand >/dev/null
 $H agent remove 9.9.3 >/dev/null
+
+step "a session moves to a new default version once it is idle, and the replaced version goes"
+docker exec "$RUN" sh -c 'mkdir -p /data/agents/claude-code/9.9.5 && sed "s/version=9\.9\.1/version=9.9.5/" /data/agents/claude-code/9.9.1/claude > /data/agents/claude-code/9.9.5/claude'
+record 9.9.5
+$H env exec web -- rm -f claude-ran
+$H session start web --claude --name up --detach >/dev/null
+ran web | grep -Eq '^version=9\.9\.1 args=--name web-up --session-id [0-9a-f-]{36} updates=1$' || fail "started as: $(ran web)"
+conv=$(ran web | sed 's/.*--session-id \([0-9a-f-]*\).*/\1/')
+# It has only just started: nobody is at it, but it has not been idle for long.
+$H agent default 9.9.5 >/dev/null
+sleep 1
+$H session list web | grep -q " up .*9\.9\.1  *idle  *$conv" || fail "a session that only just started was moved: $($H session list web)"
+docker exec "$RUN" test -e /data/agents/claude-code/9.9.1 || fail "a version was removed while a session runs it"
+# Once it says it has been idle for long, the next look moves it: the same
+# name, the same conversation, the new version.
+$H env exec web -- rm claude-ran
+$H env exec web -- touch claude-idle
+i=0; until ! $H env exec web -- test -e claude-idle; do i=$((i+1)); [ $i -lt 50 ] || fail "the stand-in did not say it is idle"; sleep 0.1; done
+$H agent default 9.9.5 >/dev/null # look now, not in half a minute
+[ "$(ran web)" = "version=9.9.5 args=--name web-up --resume $conv updates=1" ] || fail "started again as: $(ran web)"
+$H session list web | grep -q " up .*9\.9\.5  *idle  *$conv" || fail "the moved session is not listed: $($H session list web)"
+i=0; until ! docker exec "$RUN" test -e /data/agents/claude-code/9.9.1; do i=$((i+1)); [ $i -lt 50 ] || fail "the replaced version stayed"; sleep 0.1; done
+# A turn that left a command running in the background is not one to
+# restart after, and the list says why it waits. By hand it is moved anyway.
+docker exec "$RUN" sh -c 'mkdir -p /data/agents/claude-code/9.9.6 && sed "s/version=9\.9\.5/version=9.9.6/" /data/agents/claude-code/9.9.5/claude > /data/agents/claude-code/9.9.6/claude'
+record 9.9.6
+$H agent default 9.9.6 >/dev/null
+$H env exec web -- touch claude-bg claude-prompt
+activity web busy up
+$H env exec web -- rm claude-prompt
+activity web waiting up
+$H session list web | grep -q "^Session [0-9]* in web moves to Claude Code 9\.9\.6 once it is idle; for now its last turn left work in the background (1 running, 0 scheduled)\. To move it now: habitat session upgrade web [0-9]*$" || fail "the list does not say why it waits: $($H session list web)"
+$H env exec web -- rm claude-ran claude-bg
+$H session upgrade web up | grep -q "now runs Claude Code 9\.9\.6, in conversation $conv\." || fail "not moved by hand"
+[ "$(ran web)" = "version=9.9.6 args=--name web-up --resume $conv updates=1" ] || fail "started again as: $(ran web)"
+expect_fail "already runs Claude Code 9.9.6" $H session upgrade web up
+# And the version it left goes as well.
+i=0; until ! docker exec "$RUN" test -e /data/agents/claude-code/9.9.5; do i=$((i+1)); [ $i -lt 50 ] || fail "the replaced version stayed"; sleep 0.1; done
+$H session stop web up >/dev/null
 
 step "one login serves every environment, and Habitat only starts it"
 utilities() { docker ps -aq --filter "label=io.habitat.instance=$RUN" --filter label=io.habitat.role=utility; }
@@ -432,10 +525,10 @@ expect_fail "not signed in" $H agent status
 gone "logout"
 
 step "an incomplete installation is refused, not run"
-docker exec "$RUN" chmod 444 /data/agents/claude-code/9.9.1/claude
+docker exec "$RUN" chmod 444 /data/agents/claude-code/9.9.6/claude
 expect_fail "may not read and run" $H session start web --claude --detach
-docker exec "$RUN" rm /data/agents/claude-code/9.9.1/claude
-expect_fail "Repair it with: habitat agent install 9.9.1" $H session start web --claude --detach
+docker exec "$RUN" rm /data/agents/claude-code/9.9.6/claude
+expect_fail "Repair it with: habitat agent install 9.9.6" $H session start web --claude --detach
 expect_fail "not installed" $H session start tuned --claude --detach
 $H env delete tuned --yes >/dev/null
 

@@ -2,8 +2,11 @@ package environment
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -67,20 +70,43 @@ func (m *Manager) agentCommand(ctx context.Context, e *store.Environment, req ap
 	if c, ok := m.runningContainer(ctx, e); ok && c.Labels[LabelAgents] != agentsMounted {
 		return nil, nil, fmt.Errorf("%w: the container of environment %q was created by an older Habitat and does not have what Claude Code needs. Run: habitat env rebuild %s", api.ErrConflict, e.Name, e.Name)
 	}
-	argv = []string{claudecode.Path(version)}
+	// The conversation gets an ID that Habitat chose, so that it is known
+	// without reading anything Claude Code wrote, and the session can later
+	// be started again where it left off.
+	var conversation []string
+	if !choosesConversation(a.Args) && !choosesConversation(req.Argv) {
+		id, err := newConversationID()
+		if err != nil {
+			return nil, nil, err
+		}
+		conversation = []string{"--session-id", id}
+	}
+	m.trust(ctx, e)
+	return agentArgv(version, a, e.Name, req.Name, conversation, req.Argv), shared.Env(), nil
+}
+
+// agentArgv is the command line of a Claude Code session: the program of a
+// version, the manifest's launch settings, the name it shows, which
+// conversation it is (unless the arguments say), the hooks through which it
+// says what it is doing (design 9.1.1, unless the arguments bring settings
+// of their own), and then the manifest's arguments and those of this start.
+func agentArgv(version string, a Agent, environment, session string, conversation, args []string) []string {
+	argv := []string{claudecode.Path(version)}
 	if a.PermissionMode != "" {
 		argv = append(argv, "--permission-mode", a.PermissionMode)
 	}
 	if a.Model != "" {
 		argv = append(argv, "--model", a.Model)
 	}
-	rest := append(append([]string{}, a.Args...), req.Argv...)
+	rest := append(append([]string{}, a.Args...), args...)
 	if !namesSession(rest) {
-		argv = append(argv, "--name", displayName(e.Name, req.Name))
+		argv = append(argv, "--name", displayName(environment, session))
 	}
-	argv = append(argv, rest...)
-	m.trust(ctx, e)
-	return argv, shared.Env(), nil
+	argv = append(argv, conversation...)
+	if !hasFlag(rest, "--settings") {
+		argv = append(argv, "--settings", activityHooks)
+	}
+	return append(argv, rest...)
 }
 
 // displayName is what a session is called in Claude Code's own lists, among
@@ -124,6 +150,97 @@ func namesSession(args []string) bool {
 		}
 	}
 	return false
+}
+
+// A conversation's ID, as Claude Code wants it: a UUID.
+var conversationID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// newConversationID makes up a random (version 4) UUID. Tests replace it.
+var newConversationID = func() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
+}
+
+// The options with which the user says which conversation a session is:
+// a new one with an ID of their own, or an earlier one.
+var conversationFlags = []string{"--session-id", "--resume", "-r", "--continue", "-c", "--fork-session"}
+
+// choosesConversation reports whether the arguments already say which
+// conversation the session is. That is the user's choice and is left alone.
+func choosesConversation(args []string) bool { return hasFlag(args, conversationFlags...) }
+
+// hasFlag reports whether one of the options is among the arguments. What
+// follows a bare "--" is not options.
+func hasFlag(args []string, flags ...string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		for _, flag := range flags {
+			if a == flag || strings.HasPrefix(a, flag+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// activityHooks is what Claude Code is given with --settings: hooks, run
+// next to the user's own, that pass what Claude Code is doing to the helper.
+// Claude Code names each event and the conversation on the hook's input.
+var activityHooks = func() string {
+	run := []any{map[string]any{"type": "command", "command": path.Join(HelperDir, helper.BinaryName) + " claude-code hook", "timeout": 5}}
+	hooks := map[string]any{}
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "Interrupt"} {
+		hooks[event] = []any{map[string]any{"hooks": run}}
+	}
+	hooks["Notification"] = []any{map[string]any{"matcher": "idle_prompt", "hooks": run}}
+	out, err := json.Marshal(map[string]any{"hooks": hooks})
+	if err != nil {
+		panic(err)
+	}
+	return string(out)
+}()
+
+// conversationOf reads, from the command line a Claude Code session was
+// started with, which conversation it is and which version runs it. Either
+// is empty when the command line does not say: a conversation continued
+// with --continue, picked from Claude Code's list, or forked gets an ID
+// that Habitat is not told.
+//
+// This is the conversation the session began as. One that the user changes
+// inside Claude Code (with /clear or /resume) is not followed.
+func conversationOf(argv []string) (id, version string) {
+	if len(argv) == 0 {
+		return "", ""
+	}
+	if rest, ok := strings.CutPrefix(argv[0], claudecode.MountDir+"/"); ok {
+		if v, _, ok := strings.Cut(rest, "/"); ok && claudecode.ValidVersion(v) {
+			version = v
+		}
+	}
+	for i, a := range argv[1:] {
+		if a == "--" {
+			break
+		}
+		if a == "--fork-session" || a == "--continue" || a == "-c" {
+			return "", version
+		}
+		for _, flag := range []string{"--session-id", "--resume", "-r"} {
+			v, ok := strings.CutPrefix(a, flag+"=")
+			if !ok && a == flag && i+2 < len(argv) {
+				v, ok = argv[i+2], true
+			}
+			if ok && id == "" && conversationID.MatchString(strings.ToLower(v)) {
+				id = strings.ToLower(v)
+			}
+		}
+	}
+	return id, version
 }
 
 // trust records, before Claude Code starts, that the Environment's workspace
@@ -208,6 +325,10 @@ func (m *Manager) AgentInstall(ctx context.Context, agent string, req api.Instal
 	if err != nil {
 		return none, err
 	}
+	// Not removed as unused between its arrival and its becoming the default.
+	m.arriving.RLock()
+	defer m.arriving.RUnlock()
+	defer m.upgradeSoon()
 	r, err := cc.Install(ctx, version)
 	if err != nil {
 		return none, err
@@ -222,7 +343,8 @@ func (m *Manager) AgentInstall(ctx context.Context, agent string, req api.Instal
 }
 
 // AgentSetDefault makes an installed version the one used by Environments
-// that name none. Sessions that already run keep the version they have.
+// that name none. Sessions that already run are moved to it once they are
+// idle: see Upgrade.
 func (m *Manager) AgentSetDefault(_ context.Context, agent, version string) (api.AgentVersion, error) {
 	var none api.AgentVersion
 	cc, err := m.claudeCode(agent)
@@ -232,6 +354,7 @@ func (m *Manager) AgentSetDefault(_ context.Context, agent, version string) (api
 	if err := cc.SetDefault(version); err != nil {
 		return none, err
 	}
+	m.upgradeSoon()
 	r, err := cc.Installed(version)
 	return agentVersion(r, version), err
 }
