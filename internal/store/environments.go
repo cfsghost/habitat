@@ -122,7 +122,8 @@ func (s *Store) UpdateEnvironment(ctx context.Context, e *Environment) error {
 	return nil
 }
 
-// DeleteEnvironment removes the Environment's record and its shares.
+// DeleteEnvironment removes the Environment's record, its shares and its
+// variables.
 func (s *Store) DeleteEnvironment(ctx context.Context, id string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -131,6 +132,9 @@ func (s *Store) DeleteEnvironment(ctx context.Context, id string) error {
 	defer tx.Rollback()
 	// Said outright, so that it does not rest on a setting of the connection.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM shares WHERE environment_id = ?", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM environment_vars WHERE environment_id = ?", id); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM environments WHERE id = ?", id); err != nil {

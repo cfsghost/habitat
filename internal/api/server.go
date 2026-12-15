@@ -60,6 +60,19 @@ type Environments interface {
 	// connecting.
 	SessionAttach(ctx context.Context, name, session string) (stream.Conn, error)
 
+	// Profiles: files and variables kept to be copied into Environments.
+	Profiles(ctx context.Context) ([]ProfileInfo, error)
+	Profile(ctx context.Context, name string) (Profile, error)
+	ProfileChange(ctx context.Context, name string, req ProfileChange) (Profile, error)
+	ProfileCapture(ctx context.Context, name string, req CaptureProfile) (CaptureResult, error)
+	ProfileDelete(ctx context.Context, name string) error
+	// ProfileApply copies a Profile into an Environment.
+	ProfileApply(ctx context.Context, name string, req ApplyProfile) (ApplyResult, error)
+
+	// The variables an Environment's sessions and commands start with.
+	Vars(ctx context.Context, name string) (Vars, error)
+	VarsChange(ctx context.Context, name string, req ChangeVars) (Vars, error)
+
 	// Agents: the installed versions of an agent type, newest first.
 	AgentVersions(ctx context.Context, agent string) ([]AgentVersion, error)
 	AgentInstall(ctx context.Context, agent string, req InstallAgent) (AgentVersion, error)
@@ -113,7 +126,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/environments/{name}/sessions/{session}", s.handleSessionRemove)
 	mux.HandleFunc("GET /v1/environments/{name}/sessions/{session}/attach", s.handleSessionAttach)
 	mux.HandleFunc("POST /v1/environments/{name}/sessions/{session}/upgrade", s.handleSessionUpgrade)
+	mux.HandleFunc("POST /v1/environments/{name}/profiles", s.handleProfileApply)
+	mux.HandleFunc("GET /v1/environments/{name}/vars", s.handleVars)
+	mux.HandleFunc("POST /v1/environments/{name}/vars", s.handleVarsChange)
 	mux.HandleFunc("POST /v1/environments/{name}/{action}", s.handleEnvAction)
+	mux.HandleFunc("GET /v1/profiles", s.handleProfileList)
+	mux.HandleFunc("GET /v1/profiles/{name}", s.handleProfileGet)
+	mux.HandleFunc("POST /v1/profiles/{name}", s.handleProfileChange)
+	mux.HandleFunc("DELETE /v1/profiles/{name}", s.handleProfileDelete)
+	mux.HandleFunc("POST /v1/profiles/{name}/capture", s.handleProfileCapture)
 	mux.HandleFunc("GET /v1/agents/{agent}/versions", s.handleAgentVersions)
 	mux.HandleFunc("POST /v1/agents/{agent}/versions", s.handleAgentInstall)
 	mux.HandleFunc("DELETE /v1/agents/{agent}/versions/{version}", s.handleAgentRemove)
@@ -451,4 +472,86 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, Error{Message: err.Error()})
+}
+
+// maxProfileBody bounds a change of a Profile: its files, as JSON encodes
+// them, and its variables.
+const maxProfileBody = MaxProfileSize*4/3 + MaxVarsSize + 2<<20
+
+// decode reads a JSON request body of at most limit bytes into v. It writes
+// the error response and returns false if it cannot.
+func decode(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
+		return false
+	}
+	return true
+}
+
+// answer writes v, or the error.
+func answer(w http.ResponseWriter, status int, v any, err error) {
+	if err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	writeJSON(w, status, v)
+}
+
+func (s *Server) handleProfileList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Environments.Profiles(r.Context())
+	answer(w, http.StatusOK, list, err)
+}
+
+func (s *Server) handleProfileGet(w http.ResponseWriter, r *http.Request) {
+	p, err := s.Environments.Profile(r.Context(), r.PathValue("name"))
+	answer(w, http.StatusOK, p, err)
+}
+
+func (s *Server) handleProfileChange(w http.ResponseWriter, r *http.Request) {
+	var req ProfileChange
+	if !decode(w, r, maxProfileBody, &req) {
+		return
+	}
+	p, err := s.Environments.ProfileChange(r.Context(), r.PathValue("name"), req)
+	answer(w, http.StatusOK, p, err)
+}
+
+func (s *Server) handleProfileCapture(w http.ResponseWriter, r *http.Request) {
+	var req CaptureProfile
+	if !decode(w, r, maxBody, &req) {
+		return
+	}
+	res, err := s.Environments.ProfileCapture(r.Context(), r.PathValue("name"), req)
+	answer(w, http.StatusOK, res, err)
+}
+
+func (s *Server) handleProfileDelete(w http.ResponseWriter, r *http.Request) {
+	if err := s.Environments.ProfileDelete(r.Context(), r.PathValue("name")); err != nil {
+		writeError(w, statusOf(err), err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleProfileApply(w http.ResponseWriter, r *http.Request) {
+	var req ApplyProfile
+	if !decode(w, r, maxBody, &req) {
+		return
+	}
+	res, err := s.Environments.ProfileApply(r.Context(), r.PathValue("name"), req)
+	answer(w, http.StatusOK, res, err)
+}
+
+func (s *Server) handleVars(w http.ResponseWriter, r *http.Request) {
+	v, err := s.Environments.Vars(r.Context(), r.PathValue("name"))
+	answer(w, http.StatusOK, v, err)
+}
+
+func (s *Server) handleVarsChange(w http.ResponseWriter, r *http.Request) {
+	var req ChangeVars
+	if !decode(w, r, MaxVarsSize+2<<20, &req) {
+		return
+	}
+	v, err := s.Environments.VarsChange(r.Context(), r.PathValue("name"), req)
+	answer(w, http.StatusOK, v, err)
 }

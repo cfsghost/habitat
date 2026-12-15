@@ -50,6 +50,9 @@ func TestUpgrade(t *testing.T) {
 	const first = "11111111-2222-4333-8444-555555555555"
 	const second = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	newConversationID = func() (string, error) { return first, nil }
+	if _, err := fx.m.VarsChange(ctx, "plain", api.ChangeVars{Set: map[string]string{"GITHUB_TOKEN": "t"}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := fx.m.SessionStart(ctx, "plain", api.SessionRequest{Agent: AgentClaudeCode, Name: "cc", Term: "xterm-kitty"}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +140,7 @@ func TestUpgrade(t *testing.T) {
 	if len(list) != 1 || list[0].Name != "cc" || list[0].Kind != AgentClaudeCode || list[0].Term != "xterm-kitty" || !reflect.DeepEqual(list[0].Argv, want) {
 		t.Fatalf("%+v", list)
 	}
-	if env := fx.hp.started[len(fx.hp.started)-1].Env; env["CLAUDE_CONFIG_DIR"] == "" {
+	if env := fx.hp.started[len(fx.hp.started)-1].Env; env["CLAUDE_CONFIG_DIR"] == "" || env["GITHUB_TOKEN"] != "t" {
 		t.Errorf("started again without its environment: %v", env)
 	}
 	// With every session moved, the version nothing uses is gone.
@@ -295,5 +298,35 @@ func TestSessionUpgrade(t *testing.T) {
 	case <-fx.m.upgrade:
 	default:
 		t.Error("a session moved by hand does not make Upgrade look")
+	}
+}
+
+// What the new session needs is read before the old one is ended: a
+// database that does not answer leaves the session as it was.
+func TestRestartKeepsTheSessionWhenItCannotBeStarted(t *testing.T) {
+	fx := setup(t)
+	fx.create(t, "name: plain")
+	fx.install(t, "2.1.100")
+	if _, err := fx.m.AgentSetDefault(ctx, AgentClaudeCode, "2.1.100"); err != nil {
+		t.Fatal(err)
+	}
+	newConversationID = func() (string, error) { return "11111111-2222-4333-8444-555555555555", nil }
+	if _, err := fx.m.SessionStart(ctx, "plain", api.SessionRequest{Agent: AgentClaudeCode, Name: "cc"}); err != nil {
+		t.Fatal(err)
+	}
+	fx.install(t, "2.1.200")
+	e, err := fx.m.byName(ctx, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	s := &fx.only(t)[0]
+	s.Activity = &helper.Activity{State: "idle", At: now.Add(-time.Hour).Format(time.RFC3339)}
+	breakWrites(t, fx)
+	if _, err := fx.m.restartSession(ctx, &e, Agent{}, *s, "2.1.200", now, true); err == nil {
+		t.Fatal("restarted without its variables")
+	}
+	if fx.hp.removals != 0 || len(fx.only(t)) != 1 {
+		t.Errorf("the session was ended: removals %d", fx.hp.removals)
 	}
 }

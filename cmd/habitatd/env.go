@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 )
 
 const envUsage = `usage:
-  habitat env create <name> [--image IMAGE] [--cpus N] [--memory SIZE] [--description TEXT]
+  habitat env create <name> [--image IMAGE] [--cpus N] [--memory SIZE] [--description TEXT] [--profile PROFILE]...
   habitat env create -f <manifest.yaml>     (use -f - to read the manifest from standard input)
   habitat env list
   habitat env show <name>
@@ -26,7 +27,10 @@ const envUsage = `usage:
   habitat env stop <name>
   habitat env rebuild <name>
   habitat env delete <name> --yes
-  habitat env exec <name> [--timeout SECONDS] -- <command> [arguments...]`
+  habitat env exec <name> [--timeout SECONDS] -- <command> [arguments...]
+  habitat env vars <name>                 the names of its variables
+  habitat env set <name> KEY[=VALUE]...   KEY alone takes the value this shell has
+  habitat env unset <name> KEY...`
 
 // errFailed makes the command exit non-zero after the outcome was printed.
 var errFailed = errors.New("the environment is not running")
@@ -75,6 +79,8 @@ func ctlEnv(ctx context.Context, c *api.Client, args []string) error {
 			return err
 		}
 		return report(e, cmd != "stop")
+	case "vars", "set", "unset":
+		return envVars(ctx, c, cmd, args)
 	case "delete", "rm":
 		fs := flag.NewFlagSet("env delete", flag.ContinueOnError)
 		yes := fs.Bool("yes", false, "confirm that the environment's data is removed")
@@ -102,13 +108,15 @@ func envCreate(ctx context.Context, c *api.Client, args []string) error {
 	cpus := fs.Float64("cpus", 0, "CPU limit, for example 2 or 0.5")
 	memory := fs.String("memory", "", "memory limit, for example 4g")
 	desc := fs.String("description", "", "description")
+	var profiles stringList
+	fs.Var(&profiles, "profile", "a profile to apply; may be given more than once")
 	name, err := parseWithName(fs, args)
 	if err != nil && !(*file != "" && fs.NArg() == 0) {
 		return err
 	}
 	var manifest []byte
 	if *file != "" {
-		if name != "" || *image != "" || *cpus != 0 || *memory != "" || *desc != "" {
+		if name != "" || *image != "" || *cpus != 0 || *memory != "" || *desc != "" || len(profiles) > 0 {
 			return errors.New("-f cannot be combined with a name or other options: put them in the manifest")
 		}
 		if *file != "-" {
@@ -125,6 +133,7 @@ func envCreate(ctx context.Context, c *api.Client, args []string) error {
 			Image:       *image,
 			Agents:      []environment.Agent{{Type: environment.AgentClaudeCode}},
 			Resources:   environment.Resources{CPUs: *cpus, Memory: *memory},
+			Profiles:    profiles,
 		})
 		if err != nil {
 			return err
@@ -134,7 +143,19 @@ func envCreate(ctx context.Context, c *api.Client, args []string) error {
 	if err != nil {
 		return err
 	}
-	return report(e, true)
+	for _, w := range e.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	if err := report(e, true); err != nil {
+		return err
+	}
+	if len(e.Warnings) > 0 {
+		return errFailed
+	}
+	if len(e.Profiles) > 0 {
+		fmt.Printf("Applied profiles: %s\n", strings.Join(e.Profiles, ", "))
+	}
+	return nil
 }
 
 // report prints the outcome of an operation. When the Environment was meant
@@ -171,6 +192,7 @@ func printEnv(e api.Environment) {
 	row("Image", e.Image)
 	row("Workspace", environment.WorkspaceRoot+"/"+e.Name)
 	row("Container", e.ContainerID)
+	row("Profiles", strings.Join(e.Profiles, ", "))
 	row("Last error", e.LastError)
 	row("Created", e.CreatedAt)
 	row("Updated", e.UpdatedAt)

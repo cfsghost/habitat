@@ -64,8 +64,10 @@ func TestUpgradeKeepsACopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Back to what schema version 2 was.
-	if _, err := s.db.ExecContext(ctx, "DROP TABLE shares"); err != nil {
-		t.Fatal(err)
+	for _, table := range []string{"shares", "profile_files", "profile_vars", "profiles", "environment_vars"} {
+		if _, err := s.db.ExecContext(ctx, "DROP TABLE "+table); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
 		t.Fatal(err)

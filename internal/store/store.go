@@ -38,6 +38,30 @@ var migrations = []string{
 		created_at     TEXT NOT NULL,
 		PRIMARY KEY (environment_id, target)
 	)`,
+	`CREATE TABLE profiles (
+		name       TEXT PRIMARY KEY,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE profile_files (
+		profile TEXT NOT NULL REFERENCES profiles(name) ON DELETE CASCADE,
+		path    TEXT NOT NULL,
+		mode    INTEGER NOT NULL,
+		content BLOB NOT NULL,
+		PRIMARY KEY (profile, path)
+	)`,
+	`CREATE TABLE profile_vars (
+		profile TEXT NOT NULL REFERENCES profiles(name) ON DELETE CASCADE,
+		key     TEXT NOT NULL,
+		value   TEXT NOT NULL,
+		PRIMARY KEY (profile, key)
+	)`,
+	`CREATE TABLE environment_vars (
+		environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+		key            TEXT NOT NULL,
+		value          TEXT NOT NULL,
+		PRIMARY KEY (environment_id, key)
+	)`,
 }
 
 // SchemaVersion is the schema version this build expects.

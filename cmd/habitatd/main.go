@@ -147,7 +147,7 @@ func serve() error {
 
 func ctl(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("missing command. Available: env, share, session, agent, version")
+		return fmt.Errorf("missing command. Available: env, profile, share, session, agent, version")
 	}
 	c := api.NewClient(env("HABITAT_SOCKET", api.DefaultSocket))
 	if args[0] == "env" && len(args) > 1 && args[1] == "exec" {
@@ -166,6 +166,12 @@ func ctl(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		return ctlShare(ctx, c, args[1:])
+	}
+	if args[0] == "profile" {
+		// Applying waits for the environment's other operations.
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		return ctlProfile(ctx, c, args[1:])
 	}
 	if args[0] == "env" {
 		// Lifecycle operations wait for containers to stop and start.

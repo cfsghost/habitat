@@ -224,3 +224,51 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }
+
+// Profiles lists every Profile.
+func (c *Client) Profiles(ctx context.Context) ([]ProfileInfo, error) {
+	var v []ProfileInfo
+	return v, c.get(ctx, "/v1/profiles", &v)
+}
+
+// Profile returns one Profile, without file contents or variable values.
+func (c *Client) Profile(ctx context.Context, name string) (Profile, error) {
+	var v Profile
+	return v, c.get(ctx, "/v1/profiles/"+url.PathEscape(name), &v)
+}
+
+// ChangeProfile makes or changes a Profile.
+func (c *Client) ChangeProfile(ctx context.Context, name string, req ProfileChange) (Profile, error) {
+	var v Profile
+	return v, c.do(ctx, http.MethodPost, "/v1/profiles/"+url.PathEscape(name), req, &v)
+}
+
+// CaptureProfile copies files and variables of an Environment into a Profile.
+func (c *Client) CaptureProfile(ctx context.Context, name string, req CaptureProfile) (CaptureResult, error) {
+	var v CaptureResult
+	return v, c.do(ctx, http.MethodPost, "/v1/profiles/"+url.PathEscape(name)+"/capture", req, &v)
+}
+
+// DeleteProfile deletes a Profile. Environments it was applied to keep
+// what they got.
+func (c *Client) DeleteProfile(ctx context.Context, name string) error {
+	return c.do(ctx, http.MethodDelete, "/v1/profiles/"+url.PathEscape(name), nil, nil)
+}
+
+// ApplyProfile copies a Profile into an Environment.
+func (c *Client) ApplyProfile(ctx context.Context, name string, req ApplyProfile) (ApplyResult, error) {
+	var v ApplyResult
+	return v, c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/profiles", req, &v)
+}
+
+// Vars returns the names of an Environment's variables.
+func (c *Client) Vars(ctx context.Context, name string) (Vars, error) {
+	var v Vars
+	return v, c.get(ctx, "/v1/environments/"+url.PathEscape(name)+"/vars", &v)
+}
+
+// ChangeVars sets and unsets variables of an Environment.
+func (c *Client) ChangeVars(ctx context.Context, name string, req ChangeVars) (Vars, error) {
+	var v Vars
+	return v, c.do(ctx, http.MethodPost, "/v1/environments/"+url.PathEscape(name)+"/vars", req, &v)
+}

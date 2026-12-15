@@ -75,6 +75,10 @@ func (m *Manager) SessionStart(ctx context.Context, name string, req api.Session
 	case len(req.Argv) == 0:
 		hreq.Kind = SessionShell
 	}
+	// The Environment's variables, under what Habitat sets itself.
+	if hreq.Env, err = m.processEnv(ctx, &e, hreq.Env); err != nil {
+		return none, err
+	}
 	s, err := m.hp.StartSession(ctx, m.socket(e.ID), hreq)
 	if err != nil {
 		return none, helperError(name, err)

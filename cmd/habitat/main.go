@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -90,6 +91,27 @@ const usageText = `usage: habitat <command>
   env delete <name> --yes
   env exec <name> [--timeout SECONDS] -- <command> [arguments...]
                           run a command in the environment and print its output
+  env create <name> --profile PROFILE ...
+                          apply profiles to the new environment, in order
+  env vars <name>         the names of the environment's own variables
+  env set <name> KEY[=VALUE]...
+                          set variables for the sessions and commands started
+                          from now on. KEY alone takes the value this shell has
+  env unset <name> KEY...
+
+  profile create <profile> [--file PATH[:PATH-IN-HOME]]... [--env KEY[=VALUE]]...
+                          keep files of this computer (a folder is taken whole)
+                          and variables, to copy into environments
+  profile add <profile> [--file ...]... [--env ...]...
+  profile remove <profile> [--file PATH-IN-HOME]... [--env KEY]...
+  profile capture <profile> --from <environment> [--path PATH-IN-HOME]... [--env KEY]... [--all-env]
+                          take files and variables from an environment
+  profile list
+  profile show <profile>  what it holds; values are never shown
+  profile apply <profile> <environment> [--force]
+                          copy it into an environment; --force replaces what
+                          differs there
+  profile delete <profile> --yes
 
   share add <environment> <folder> [<path-in-environment>] [--rw]
                           open a folder of this computer to the environment,
@@ -168,6 +190,11 @@ func main() {
 		if args, err = shareInput(cfg, args); err != nil {
 			break
 		}
+		// So are files and values to put in a profile or an environment.
+		var input []byte
+		if input, args, err = hostInput(args); err != nil {
+			break
+		}
 		var c container
 		if c, err = up(cfg, false); err == nil {
 			// A login needs the terminal as a session does.
@@ -177,7 +204,7 @@ func main() {
 					os.Exit(code)
 				}
 			} else {
-				err = forward(c, args)
+				err = forward(c, args, input)
 			}
 		}
 	}
@@ -390,7 +417,9 @@ func down(cfg config) error {
 }
 
 // forward runs a command in the Habitat container with the user's terminal attached.
-func forward(c container, args []string) error {
+// forward runs a command in the Habitat container. input, when not nil, is
+// its standard input.
+func forward(c container, args []string, input []byte) error {
 	stdin, args, err := manifestInput(args)
 	if err != nil {
 		return err
@@ -401,12 +430,15 @@ func forward(c container, args []string) error {
 	a := []string{"exec", "-i"}
 	// A terminal is requested only when both ends are one. /dev/null is a
 	// character device too, so the file mode alone does not tell.
-	if term.IsTerminal(int(stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
+	if input == nil && term.IsTerminal(int(stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())) {
 		a = append(a, "-t")
 	}
 	a = append(a, c.id, "habitatd", "ctl")
 	cmd := exec.Command("docker", append(a, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, os.Stdout, os.Stderr
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	return cmd.Run()
 }
 

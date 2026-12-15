@@ -132,7 +132,9 @@ type Manager struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex // one per Environment ID
-	self  *runtime.Self
+	// profileMu is held while a Profile is read to be changed and saved.
+	profileMu sync.Mutex
+	self      *runtime.Self
 
 	// agents is held for reading while an agent session starts and for
 	// writing while a version is removed.
@@ -176,6 +178,15 @@ func (m *Manager) Create(ctx context.Context, manifest []byte) (api.Environment,
 		return api.Environment{}, err
 	}
 	e := &store.Environment{ID: id, Name: mf.Name, DesiredState: DesiredRunning, Phase: PhasePending}
+	// The profiles are read first: a name that is wrong stops the create.
+	profiles := make([]store.Profile, 0, len(mf.Profiles))
+	for _, name := range mf.Profiles {
+		p, err := m.loadProfile(ctx, name)
+		if err != nil {
+			return api.Environment{}, err
+		}
+		profiles = append(profiles, p)
+	}
 
 	unlock := m.lock(id)
 	defer unlock()
@@ -191,10 +202,35 @@ func (m *Manager) Create(ctx context.Context, manifest []byte) (api.Environment,
 		return api.Environment{}, fmt.Errorf("create environment directories: %w", err)
 	}
 	m.log.Info("environment created", "id", id, "name", mf.Name)
+	// The variables are kept before the container is made, so that they
+	// are there whether or not it starts.
+	if len(profiles) > 0 {
+		vars := map[string]string{}
+		for _, p := range profiles {
+			for k, v := range p.Vars {
+				vars[k] = v
+			}
+		}
+		if err := checkVars(vars); err != nil {
+			os.RemoveAll(m.dir(id))
+			m.st.DeleteEnvironment(ctx, id)
+			return api.Environment{}, err
+		}
+		if err := m.st.SaveEnvironmentVars(ctx, id, vars); err != nil {
+			os.RemoveAll(m.dir(id))
+			m.st.DeleteEnvironment(ctx, id)
+			return api.Environment{}, err
+		}
+	}
 	if err := m.provision(ctx, e); err != nil {
+		if len(profiles) > 0 {
+			err = fmt.Errorf("%w\nThe files of its profiles were not copied in: once it runs, apply them with habitat profile apply <profile> %s", err, e.Name)
+		}
 		return api.Environment{}, err
 	}
-	return m.view(e), nil
+	v := m.view(e)
+	v.Warnings = m.applyManifestProfiles(ctx, e, profiles)
+	return v, nil
 }
 
 // List returns every Environment, with its phase checked against the runtime.
@@ -302,7 +338,11 @@ func (m *Manager) Exec(ctx context.Context, name string, req api.ExecRequest) (a
 	if err := m.mustRun(ctx, &e); err != nil {
 		return none, err
 	}
-	res, err := m.hp.Exec(ctx, m.socket(e.ID), helper.ExecRequest{Argv: req.Argv, TimeoutSeconds: req.TimeoutSeconds})
+	env, err := m.processEnv(ctx, &e, nil)
+	if err != nil {
+		return none, err
+	}
+	res, err := m.hp.Exec(ctx, m.socket(e.ID), helper.ExecRequest{Argv: req.Argv, Env: env, TimeoutSeconds: req.TimeoutSeconds})
 	if err != nil {
 		return none, helperError(name, err)
 	}
@@ -1091,6 +1131,7 @@ func (m *Manager) view(e *store.Environment) api.Environment {
 	}
 	if mf, err := m.manifest(e); err == nil {
 		v.Description = mf.Description
+		v.Profiles = mf.Profiles
 		v.Image = mf.Image
 		if v.Image == "" {
 			v.Image = m.cfg.BaseImage

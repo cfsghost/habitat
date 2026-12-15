@@ -31,6 +31,9 @@ type Manifest struct {
 	Image       string    `yaml:"image,omitempty"`
 	Agents      []Agent   `yaml:"agents,omitempty"`
 	Resources   Resources `yaml:"resources,omitempty"`
+	// Profiles are copied into the Environment when it is created, in
+	// order, each replacing what the one before gave (design 6.4).
+	Profiles []string `yaml:"profiles,omitempty"`
 }
 
 // Agent is one entry of the manifest's agent list.
@@ -133,6 +136,19 @@ func (m *Manifest) Validate() error {
 		if err := ValidateAgentArgs(a.Args); err != nil {
 			return invalid("agents[%d]: args: %v", i, err)
 		}
+	}
+	if len(m.Profiles) > MaxManifestProfiles {
+		return invalid("profiles: at most %d", MaxManifestProfiles)
+	}
+	seenProfile := map[string]bool{}
+	for i, p := range m.Profiles {
+		if err := validProfileName(p); err != nil {
+			return invalid("profiles[%d]: %v", i, strings.TrimPrefix(err.Error(), api.ErrInvalid.Error()+": "))
+		}
+		if seenProfile[p] {
+			return invalid("profiles[%d]: %q is listed more than once", i, p)
+		}
+		seenProfile[p] = true
 	}
 	if _, err := runtime.NanoCPUs(m.Resources.CPUs); err != nil {
 		return invalid("resources.cpus: %v", err)

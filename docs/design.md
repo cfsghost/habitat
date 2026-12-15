@@ -269,16 +269,38 @@ This mode is not the default and is implemented after the shared login.
 
 API key accounts (Console) are a later option: environment variable, `apiKeyHelper`, or injection by a gateway on the Habitat side. Proxy-side injection is never used for subscription accounts.
 
-### 6.4 Environment Credentials
+### 6.4 Environment Credentials: Profiles
 
-Service credentials such as GitHub and GCP can enter an Environment in two ways:
+Tools in an Environment need the user's own credentials to be useful: an SSH key that GitHub already knows, a `gh` or `gcloud` login, an npm token. A key generated per Environment would be useless until registered everywhere, so Habitat copies existing ones in.
 
-- Stored in the Credential Store, referenced from the manifest, and passed to each session when it starts, as environment variables of that process. They are not set on the container, because environment variables set on a container are written in plain text into Docker's own configuration files.
-- The user logs in interactively inside the container (for example `gh auth login`), and the credential lands directly in that Environment's `home/`.
+The agent can read whatever these tools can read. A tool and the agent run as the same user in the same container, and there is no way to give a credential to one and not the other. Habitat therefore does not try to hide credentials from the agent inside an Environment. What it controls is which Environment gets which credentials.
 
-Both are supported. Logging in directly inside the container is the most natural way to work, and since each Environment has its own HOME, logins do not affect each other.
+A **Profile** is a named set of:
 
-Credentials from the second path are not managed by the Credential Store. They are stored in `home/` in each tool's own format. Therefore:
+- **Files** for the Environment's HOME, each with a path relative to HOME and a mode, for example `.ssh/id_ed25519`, `.gitconfig`, `.config/gh/hosts.yml`, `.npmrc`.
+- **Environment variables**, for example `GITHUB_TOKEN`.
+
+A Profile is made from files and values of the host (`profile create`, `profile add`; the host CLI reads them and sends them on standard input, never as command arguments), or captured from an Environment the user has already set up by hand (`profile capture --from`).
+
+A Profile is applied when an Environment is created (`env create --profile`, or `profiles:` in the manifest, which names Profiles and holds nothing secret), or later to an existing one (`profile apply`). Several can be applied; a later one wins.
+
+- **Applying copies.** Files are written into the Environment's `home/`; variables become the Environment's own. Afterwards the two are independent: the Environment can change what it got, and a change to the Profile reaches an Environment only when the Profile is applied again. Environments differ, and a copy lets each one differ.
+- **Nothing is overwritten silently.** If the Environment already has a file or variable with different content, applying changes nothing and lists the differences, unless `--force` is given. A folder in the place of a file is never replaced.
+- **Files are copied only into a running Environment.** Docker fills an empty `home/` from the image when the container is first made; writing into it before would stop that. A Profile that holds only variables can be applied at any time.
+
+An Environment's variables are stored by Habitat (SQLite) and passed to every session and command when it starts, as environment variables of that process. They are not set on the container, because environment variables set on a container are written in plain text into Docker's own configuration files, and they are not written into a shell startup file. `env set` and `env unset` change them; the change reaches sessions started afterwards. What Habitat sets itself (such as `CLAUDE_CONFIG_DIR`) is applied over them.
+
+Limits:
+
+- **Claude's login is never in a Profile.** Every Environment shares one Claude Code login (6.2). Paths under `.claude` and `.claude.json*` and variables starting with `CLAUDE_` or `ANTHROPIC_` are refused, so that a Claude credential cannot be copied from Environment to Environment. Variables that the container or Habitat set (`HOME`, `PATH`, `HABITAT_*` and the like) are refused too.
+- **Capturing treats `home/` as untrusted.** It is read through a handle that cannot leave `home/`, symbolic links and anything but regular files are skipped and reported, and files are opened without blocking and read up to a size limit. Applying writes through the same kind of handle: each file is written to a new temporary file and renamed into place, so a symbolic link in the way is replaced, not written through.
+- **Sizes are bounded**: 1 MiB a file, 500 files and 8 MiB a Profile, 200 variables and 256 KiB of values an Environment.
+- **Storage.** Profiles are kept in the SQLite database in the data volume, which only root in the Habitat container can read. They are not encrypted; the Credential Store (5.4) may hold them later.
+- **Listing never shows values.** `profile show` and `env vars` list file paths and variable names only.
+
+Logging in interactively inside an Environment (for example `gh auth login`) still works, and the credential lands in that Environment's `home/`. `profile capture` turns such a login into a Profile for other Environments.
+
+Credentials in `home/`, from either path, are stored in each tool's own format. Therefore:
 
 - `home/` is not included in export packages by default (see section 10).
 - When the user chooses to export `home/`, Habitat excludes a list of known credential paths (for example `~/.ssh`, `~/.config/gh`, `~/.config/gcloud`, `~/.aws`) and warns that the list cannot cover every tool.
@@ -293,16 +315,16 @@ Credentials from the second path are not managed by the Credential Store. They a
 | Description | Description |
 | Image | The Habitat base image, or an image built on it (see 7.4) |
 | Agents | List of agents. Each entry has a `type`, an optional `version`, launch settings (`permissionMode`, `model`, `args`; see 5.5) and whether sessions can be started remotely (see 9.1). Only `claude-code` at first |
-| Secrets | References to Environment-specific credentials |
+| Profiles | Names of Profiles to apply when the Environment is created (see 6.4) |
 | Resources | CPU and memory limits |
 | Ports | Container ports to make reachable from the host (see 8.2) |
 | Network | Reserved for future network policy |
 | Volumes | Additional persistent storage |
-| EnvironmentVariables | Environment variables (no sensitive values) |
+| EnvironmentVariables | Environment variables (no sensitive values; those come from Profiles) |
 | Toolchain | System packages and tools installed into the Environment's image (see 7.4) |
 | Metadata | Custom labels |
 
-Sensitive data is always expressed as a credential reference. The manifest describes only the content of the Environment and holds nothing specific to one host, so it can be carried to another host unchanged.
+Sensitive data is never written in the manifest: it is named through a Profile. The manifest describes only the content of the Environment and holds nothing specific to one host, so it can be carried to another host unchanged.
 
 There is no hard limit on storage usage. Habitat manages isolated agent environments. It is not a strict resource control system.
 
@@ -313,6 +335,7 @@ There is no hard limit on storage usage. Habitat manages isolated agent environm
 | ID | Unique identifier, assigned by the local Habitat on create or import |
 | DesiredState | `running` or `stopped` |
 | Shares | Host folders shared into this Environment (see 8.1) |
+| Variables | Environment variables passed to its sessions and commands (see 6.4) |
 | PortBindings | The host port assigned to each declared container port (see 8.2) |
 | Phase | Current phase (see section 9) |
 | ContainerID | The container currently backing the Environment |
@@ -557,7 +580,7 @@ A session's terminal must be held by a long-lived program inside the container i
 
 A terminal that does not read its output slows the session's program down rather than losing output, for up to 5 seconds. After that its connection is closed, which also ends a write to it that is under way, and the session continues for the others and for whoever attaches next.
 
-The helper has no control of Docker, cannot access the Credential Store, and makes no decisions. Credentials from the Credential Store only pass through it on the way to a process when a session starts, and are not stored.
+The helper has no control of Docker, cannot access the Credential Store or Profiles, and makes no decisions. An Environment's variables only pass through it on the way to a process when a session or command starts, and are not stored.
 
 ## 10. Environment Migration
 

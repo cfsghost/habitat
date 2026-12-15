@@ -43,8 +43,13 @@ type Environment struct {
 	Phase        string `json:"phase"`
 	ContainerID  string `json:"containerId,omitempty"`
 	LastError    string `json:"lastError,omitempty"`
-	CreatedAt    string `json:"createdAt"`
-	UpdatedAt    string `json:"updatedAt"`
+	// Profiles are those the manifest names, applied when it was created.
+	Profiles  []string `json:"profiles,omitempty"`
+	CreatedAt string   `json:"createdAt"`
+	UpdatedAt string   `json:"updatedAt"`
+	// Warnings are set by a create: what could not be done although the
+	// Environment exists.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // CreateEnvironment is the body of POST /v1/environments.

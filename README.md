@@ -20,6 +20,7 @@ Early development. Claude Code is the supported agent. What works today is descr
 - [Sessions](#sessions)
 - [Claude Code](#claude-code)
 - [Sharing a folder of your computer](#sharing-a-folder-of-your-computer)
+- [Keys, tokens and settings: profiles](#keys-tokens-and-settings-profiles)
 - [The manifest](#the-manifest)
 - [The Habitat service](#the-habitat-service)
 - [When something is wrong](#when-something-is-wrong)
@@ -230,6 +231,42 @@ habitat env rebuild web                       # a change takes effect with a new
 - **Shares belong to this computer.** They are not part of the manifest. Deleting an Environment never touches a shared folder.
 - **Permissions.** On Linux the Environment's user has user ID 1000. A folder owned by another user is readable only as far as its permissions allow others, and writable only if they do. On macOS Docker maps ownership for you, and the folder has to be one Docker is allowed to share (your home folder is, by default).
 
+## Keys, tokens and settings: profiles
+
+Tools in an Environment need your keys and logins: an SSH key GitHub knows, a `gh` login, an npm token. A **profile** keeps a set of them, files for the Environment's HOME and environment variables, so you can put them into Environments when you make them.
+
+```sh
+# From files and values of this computer
+habitat profile create github --file ~/.ssh/id_ed25519 --file ~/.gitconfig --env GITHUB_TOKEN
+habitat profile create npm --file ~/work/npmrc:.npmrc --env NPM_TOKEN=abc123
+
+# Or from an Environment you set up by hand
+habitat profile capture github --from web --path .ssh --path .config/gh --env GITHUB_TOKEN
+
+# Use them
+habitat env create api --profile github --profile npm   # or profiles: [github, npm] in the manifest
+habitat profile apply github web                        # into an Environment that exists
+habitat profile list
+habitat profile show github                             # paths and names, never values
+```
+
+- **`--file`** takes a file or a folder (all of it). It goes to the same place under HOME as it is under your home folder; to put it elsewhere, write `SOURCE:PATH-IN-HOME`. **`--env KEY`** takes the value your shell has; `--env KEY=VALUE` gives one. The `habitat` command reads them on your computer and sends them on its standard input, not as arguments.
+- **A profile is copied, not linked.** Each Environment can change what it got, and changing the profile later (`profile add`, `profile remove`) does not change Environments it was applied to. Apply it again to bring one up to date.
+- **Nothing is overwritten silently.** If the Environment has one of the profile's files or variables with other content, `profile apply` changes nothing and lists them. Add `--force` to replace them.
+- **Files go only into a running Environment.** A profile with only variables can be applied any time.
+- **The agent can read all of it**, as the tools that use it must. Give each Environment only the profiles it needs.
+- **Not for Claude.** Claude Code's login is shared by every Environment already (see [Signing in](#signing-in)). A profile cannot hold `.claude`, `.claude.json`, or variables starting with `CLAUDE_` or `ANTHROPIC_`.
+- **Where they are kept.** In Habitat's database in its data volume, readable only by the Habitat service, not encrypted. `profile delete <name> --yes` removes one; Environments keep their copy.
+
+An Environment's own variables can also be set directly. They reach the shells, commands and Claude Code sessions started afterwards; they are not set on the container, and not written to a file in HOME:
+
+```sh
+habitat env set web GITHUB_TOKEN          # the value this shell has
+habitat env set web REGION=eu-west-1
+habitat env vars web                      # names only
+habitat env unset web REGION
+```
+
 ## The manifest
 
 An Environment is described by a manifest. `env create <name>` writes one from its options; `env create -f` takes one you wrote:
@@ -241,6 +278,7 @@ image: habitat-base:dev            # optional; must be built on the Habitat base
 resources:                         # optional
   cpus: 2
   memory: 4g                       # a number with k, m or g
+profiles: [github, npm]            # optional; applied when it is created, in order
 agents:                            # optional
   - type: claude-code
     version: 2.1.332               # optional; the default version otherwise
@@ -317,6 +355,13 @@ Folders of your computer that you shared are not touched by any of this.
 | `env start`, `env stop`, `env rebuild <name>` | Start, stop, or replace the container |
 | `env delete <name> --yes` | Remove an Environment and its data |
 | `env exec <name> [--timeout SECONDS] -- <command>` | Run one command and print its output |
+| `env create <name> --profile P ...` | Create an Environment with profiles applied |
+| `env vars <name>`, `env set <name> KEY[=VALUE]...`, `env unset <name> KEY...` | The Environment's own variables |
+| `profile create <p> [--file PATH[:IN-HOME]]... [--env KEY[=VALUE]]...` | Keep files and variables as a profile |
+| `profile add`, `profile remove <p> [--file ...] [--env ...]` | Change a profile |
+| `profile capture <p> --from <env> [--path P]... [--env KEY]... [--all-env]` | Take them from an Environment |
+| `profile list`, `profile show <p>`, `profile delete <p> --yes` | Look at and remove profiles |
+| `profile apply <p> <env> [--force]` | Copy a profile into an Environment |
 | `session start <env> [--claude] [--name NAME] [--detach] [-- <arguments>]` | Start a shell, a command, or Claude Code |
 | `session list [--all] [<env>]` | List sessions |
 | `session attach <env> <session>`, `session stop <env> <session>` | Return to a session, or end it |

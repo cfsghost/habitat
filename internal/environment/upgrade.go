@@ -281,12 +281,18 @@ func (m *Manager) restartSession(ctx context.Context, e *store.Environment, a Ag
 	if !still {
 		return none, fmt.Errorf("it is no longer there")
 	}
+	// All that the new session needs is ready before the old one ends, so
+	// that nothing can stop it from being started after.
+	resume := []string{"--resume", seen.Conversation}
+	env, err := m.processEnv(ctx, e, shared.Env())
+	if err != nil {
+		return none, err
+	}
 	if _, err := m.hp.RemoveSession(ctx, socket, s.ID); err != nil {
 		return none, helperError(e.Name, err)
 	}
-	resume := []string{"--resume", seen.Conversation}
 	req := helper.SessionRequest{
-		Name: s.Name, Kind: AgentClaudeCode, Env: shared.Env(), Term: s.Term,
+		Name: s.Name, Kind: AgentClaudeCode, Env: env, Term: s.Term,
 		Argv: agentArgv(target, a, e.Name, s.Name, resume, nil),
 	}
 	if !termType.MatchString(req.Term) {
