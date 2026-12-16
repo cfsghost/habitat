@@ -1,0 +1,8 @@
+name: docker
+description: Registries the docker command is signed in to
+files:
+  - .docker/config.json
+checks:
+  - file: .docker/config.json
+    pattern: '"(credsStore|credHelpers)"'
+    note: "docker keeps the sign-ins in a store of this computer, so the file alone does not sign docker in. Sign in again in the environment with docker login."

@@ -1,0 +1,11 @@
+name: kube
+description: kubectl clusters and contexts
+files:
+  - .kube/config
+checks:
+  - file: .kube/config
+    pattern: '(?m)^\s*command:'
+    note: "A cluster signs in by running a program, which the environment must have as well."
+  - file: .kube/config
+    pattern: '(?m)^\s*(certificate-authority|client-certificate|client-key):\s'
+    note: "It names certificate files of this computer: add them to the profile too, or use the -data forms that hold them in the file."

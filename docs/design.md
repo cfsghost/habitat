@@ -282,6 +282,23 @@ A **Profile** is a named set of:
 
 A Profile is made from files and values of the host (`profile create`, `profile add`; the host CLI reads them and sends them on standard input, never as command arguments), or captured from an Environment the user has already set up by hand (`profile capture --from`).
 
+**Templates** make a Profile from what a common tool keeps without the user knowing where that is. A template names files of HOME (wildcards allowed below the first folder) and variables, for example `github`: `.gitconfig`, `.ssh/config`, `.ssh/id_*`, `.config/gh/hosts.yml`, `GITHUB_TOKEN`, `GH_TOKEN`. It holds no content. The templates come with the host CLI, which is where files are read:
+
+- `profile template show` lists what a template finds on the host, by names and sizes, without reading anything. `profile create --template` shows the same list and reads only after the user says yes, or with `--yes`; with no terminal to ask on it refuses. A glob such as `.ssh/id_*` can find more keys than the user had in mind.
+- What a template finds is read exactly as `--file` and `--env` are, under the same rules. A template cannot name `.claude`, `.claude.json*`, a wildcard in the first folder, or variables starting with `CLAUDE_`, `ANTHROPIC_` or `HABITAT_`; a file it finds that leads to Claude Code's files is skipped.
+- A template may hold **checks**: patterns known to work on the host and not in an Environment, which runs Linux, such as `UseKeychain` in `.ssh/config` or `gh` keeping its token in the macOS Keychain. A matching file is pointed out, with the line and what to do. Nothing is changed: rewriting a user's SSH or Git configuration is theirs to do. Any file that names a path under the host's home folder is pointed out too.
+- Templates never run commands on the host (such as `gh auth token`), which would make a template able to run anything.
+
+**Host files reached through what an agent can change.** A share with `--rw`, and a workspace share unless `--ro`, lets an agent create files on the host. An agent could put there a link with an innocent name (`proj/.npmrc`) that leads to another file of the host (`~/.aws/credentials`); a user who later reads that name into a Profile would copy the other file into every Environment the Profile is applied to. The host CLI therefore:
+
+- asks Docker which host folders the containers Habitat made have bind-mounted writable, from every container with Habitat's role label (Docker is asked, not the service, so that a share removed from the record and still mounted until the Environment is rebuilt counts too). When Docker does not answer, nothing is read;
+- follows each path as the system does, one name at a time, and refuses it when any path on the way, a link or what a link leads to, is in such a folder. A folder that is read is read without them;
+- in a folder it reads, follows a link only when it leads to a regular file inside that folder, and passes over and reports the others: a link that leads out is taken only when named with `--file`;
+- shows where a file named by `--file` or found by a template leads when it is itself a link, and reads it only once the user has said yes (or with `--yes`).
+- tells a folder by what it is (the file system's identity of it), not by how its path is written, and Claude Code's names (`.claude`, `.claude.json*`) in any letter case. A file system that does not tell letter cases or forms of a letter apart, such as macOS's by default or a USB drive on Linux, gives one folder many names; checking the operating system instead would miss the second kind.
+
+Nothing of an Environment is written to files of the host, not even by `profile capture`, which keeps what it captures in Habitat: an Environment's content is not trusted, and writing it to host files would let an agent change the host's configuration.
+
 A Profile is applied when an Environment is created (`env create --profile`, or `profiles:` in the manifest, which names Profiles and holds nothing secret), or later to an existing one (`profile apply`). Several can be applied; a later one wins.
 
 - **Applying copies.** Files are written into the Environment's `home/`; variables become the Environment's own. Afterwards the two are independent: the Environment can change what it got, and a change to the Profile reaches an Environment only when the Profile is applied again. Environments differ, and a copy lets each one differ.

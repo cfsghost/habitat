@@ -1,0 +1,5 @@
+name: npm
+description: npm registries and their tokens
+files:
+  - .npmrc
+vars: [NPM_TOKEN]

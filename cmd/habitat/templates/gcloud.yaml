@@ -1,0 +1,10 @@
+name: gcloud
+description: The Google Cloud CLI and application default credentials
+files:
+  - .config/gcloud/active_config
+  - .config/gcloud/configurations/
+  - .config/gcloud/credentials.db
+  - .config/gcloud/access_tokens.db
+  - .config/gcloud/legacy_credentials/
+  - .config/gcloud/application_default_credentials.json
+vars: [CLOUDSDK_CORE_PROJECT, GOOGLE_CLOUD_PROJECT]

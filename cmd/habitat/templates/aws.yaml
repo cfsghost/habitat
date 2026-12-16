@@ -1,0 +1,13 @@
+name: aws
+description: The AWS CLI and SDKs
+files:
+  - .aws/config
+  - .aws/credentials
+vars: [AWS_PROFILE, AWS_REGION, AWS_DEFAULT_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN]
+checks:
+  - file: .aws/config
+    pattern: '(?im)^\s*credential_process\b'
+    note: "credential_process runs a program to get keys, which the environment must have as well."
+  - file: .aws/config
+    pattern: '(?im)^\s*sso_'
+    note: "SSO sign-ins are kept for hours only: sign in again in the environment with aws sso login."

@@ -102,7 +102,14 @@ const usageText = `usage: habitat <command>
   profile create <profile> [--file PATH[:PATH-IN-HOME]]... [--env KEY[=VALUE]]...
                           keep files of this computer (a folder is taken whole)
                           and variables, to copy into environments
-  profile add <profile> [--file ...]... [--env ...]...
+  profile create [<profile>] --template TEMPLATE... [--yes] [--file ...] [--env ...]
+                          take what a template names, for a tool such as
+                          github or aws, once you have seen it and said yes
+  profile templates       the templates, and how much of each is on this computer
+  profile template show <template>
+                          what a template takes from this computer; nothing
+                          is read
+  profile add <profile> [--file ...]... [--env ...]... [--template ...]
   profile remove <profile> [--file PATH-IN-HOME]... [--env KEY]...
   profile capture <profile> --from <environment> [--path PATH-IN-HOME]... [--env KEY]... [--all-env]
                           take files and variables from an environment
@@ -185,6 +192,11 @@ func main() {
 	default:
 		if args[0] == "version" {
 			fmt.Printf("Habitat CLI:     %s (commit %s)\n", version.Version, version.Commit)
+		}
+		// Templates are of this computer alone.
+		var done bool
+		if done, err = hostOnly(args); done {
+			break
 		}
 		// A folder to share is looked at before anything is started.
 		if args, err = shareInput(cfg, args); err != nil {

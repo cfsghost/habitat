@@ -236,7 +236,12 @@ habitat env rebuild web                       # a change takes effect with a new
 Tools in an Environment need your keys and logins: an SSH key GitHub knows, a `gh` login, an npm token. A **profile** keeps a set of them, files for the Environment's HOME and environment variables, so you can put them into Environments when you make them.
 
 ```sh
-# From files and values of this computer
+# From a template: what a common tool keeps, found on this computer
+habitat profile templates                       # which there are, and what of each you have
+habitat profile template show github            # what it would take; nothing is read
+habitat profile create --template github        # shows the list and asks before reading
+
+# From files and values you name
 habitat profile create github --file ~/.ssh/id_ed25519 --file ~/.gitconfig --env GITHUB_TOKEN
 habitat profile create npm --file ~/work/npmrc:.npmrc --env NPM_TOKEN=abc123
 
@@ -251,6 +256,9 @@ habitat profile show github                             # paths and names, never
 ```
 
 - **`--file`** takes a file or a folder (all of it). It goes to the same place under HOME as it is under your home folder; to put it elsewhere, write `SOURCE:PATH-IN-HOME`. **`--env KEY`** takes the value your shell has; `--env KEY=VALUE` gives one. The `habitat` command reads them on your computer and sends them on its standard input, not as arguments.
+- **Templates** name what tools keep: `github`, `gitlab`, `aws`, `gcloud`, `npm`, `docker` and `kube` so far. They hold no content: what one names is read as `--file` and `--env` are, once you have seen the list and said yes (`--yes` to not be asked). Several can be combined, and `--file` and `--env` given with them take the place of what they take for the same path or name. A profile made without a name is named after its first template.
+- **Nothing is read through a folder an Environment can change.** In a folder shared with `--rw` or as a writable workspace, an agent could put a link that leads to any file of your computer, such as a key. So `--file` and templates refuse a file whose way passes through such a folder, and a folder you name is read without them. In a folder you name, a link is followed only when it leads to a file in that folder; to take one that leads out, name it with `--file`. A file you name that is a link is shown with where it leads, and read once you have said yes.
+- **Notes on what will not work as it is.** A file can be right on this computer and wrong in an Environment, which runs Linux. A profile made from a template says so when it can: `UseKeychain` in `.ssh/config` (ssh on Linux stops at it), sign-ins kept in the macOS Keychain (`gh`, `git`, `docker`), paths of this computer. Nothing is changed for you.
 - **A profile is copied, not linked.** Each Environment can change what it got, and changing the profile later (`profile add`, `profile remove`) does not change Environments it was applied to. Apply it again to bring one up to date.
 - **Nothing is overwritten silently.** If the Environment has one of the profile's files or variables with other content, `profile apply` changes nothing and lists them. Add `--force` to replace them.
 - **Files go only into a running Environment.** A profile with only variables can be applied any time.
@@ -358,6 +366,8 @@ Folders of your computer that you shared are not touched by any of this.
 | `env create <name> --profile P ...` | Create an Environment with profiles applied |
 | `env vars <name>`, `env set <name> KEY[=VALUE]...`, `env unset <name> KEY...` | The Environment's own variables |
 | `profile create <p> [--file PATH[:IN-HOME]]... [--env KEY[=VALUE]]...` | Keep files and variables as a profile |
+| `profile create [<p>] --template T... [--yes]` | Make a profile from what a tool keeps, after showing it |
+| `profile templates`, `profile template show <t>` | The templates, and what each finds on this computer |
 | `profile add`, `profile remove <p> [--file ...] [--env ...]` | Change a profile |
 | `profile capture <p> --from <env> [--path P]... [--env KEY]... [--all-env]` | Take them from an Environment |
 | `profile list`, `profile show <p>`, `profile delete <p> --yes` | Look at and remove profiles |

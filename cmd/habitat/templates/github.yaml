@@ -1,0 +1,29 @@
+name: github
+description: Git, SSH keys and the GitHub CLI
+files:
+  - .gitconfig
+  - .config/git/
+  - .ssh/config
+  - .ssh/known_hosts
+  - .ssh/id_*
+  - .config/gh/hosts.yml
+  - .config/gh/config.yml
+vars: [GITHUB_TOKEN, GH_TOKEN]
+checks:
+  - file: .ssh/config
+    pattern: '(?im)^\s*UseKeychain\b'
+    note: "UseKeychain is an option of macOS alone: ssh on Linux stops at it. Put 'IgnoreUnknown UseKeychain' at the top of .ssh/config, or remove the line."
+  - file: .ssh/config
+    pattern: '(?im)^\s*IdentityAgent\b'
+    note: "IdentityAgent names an agent of this computer, which the environment does not have: keys in such an agent are not in the profile."
+  - file: .gitconfig
+    pattern: '(?im)^\s*helper\s*=\s*osxkeychain'
+    note: "Git keeps passwords in the macOS Keychain, which the environment does not have. Use an SSH key or GH_TOKEN there."
+  - file: .gitconfig
+    pattern: '(?i)/Applications/'
+    note: "It runs a program of this computer, as for signing commits, which the environment does not have."
+  - file: .config/gh/hosts.yml
+    pattern: '(?m)oauth_token:'
+    missing: true
+    unless: [GH_TOKEN, GITHUB_TOKEN]
+    note: "gh keeps its token in the system keychain here, so hosts.yml alone does not sign gh in. Set GH_TOKEN, for example: habitat profile add PROFILE --env GH_TOKEN=$(gh auth token)"

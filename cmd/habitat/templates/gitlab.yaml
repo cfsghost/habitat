@@ -1,0 +1,23 @@
+name: gitlab
+description: Git, SSH keys and the GitLab CLI
+files:
+  - .gitconfig
+  - .config/git/
+  - .ssh/config
+  - .ssh/known_hosts
+  - .ssh/id_*
+  - .config/glab-cli/config.yml
+vars: [GITLAB_TOKEN, GITLAB_HOST]
+checks:
+  - file: .ssh/config
+    pattern: '(?im)^\s*UseKeychain\b'
+    note: "UseKeychain is an option of macOS alone: ssh on Linux stops at it. Put 'IgnoreUnknown UseKeychain' at the top of .ssh/config, or remove the line."
+  - file: .ssh/config
+    pattern: '(?im)^\s*IdentityAgent\b'
+    note: "IdentityAgent names an agent of this computer, which the environment does not have: keys in such an agent are not in the profile."
+  - file: .gitconfig
+    pattern: '(?im)^\s*helper\s*=\s*osxkeychain'
+    note: "Git keeps passwords in the macOS Keychain, which the environment does not have. Use an SSH key or GITLAB_TOKEN there."
+  - file: .gitconfig
+    pattern: '(?i)/Applications/'
+    note: "It runs a program of this computer, as for signing commits, which the environment does not have."

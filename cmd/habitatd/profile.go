@@ -119,7 +119,7 @@ func ctlProfile(ctx context.Context, c *api.Client, args []string) error {
 		if req.Create {
 			verb = "Created"
 		}
-		fmt.Printf("%s profile %s: %d files, %d variables.\n", verb, p.Name, len(p.Files), len(p.Vars))
+		fmt.Printf("%s profile %s: %s, %s.\n", verb, p.Name, count(len(p.Files), "file"), count(len(p.Vars), "variable"))
 		return nil
 	case "remove", "rm":
 		var files, vars stringList
@@ -139,7 +139,7 @@ func ctlProfile(ctx context.Context, c *api.Client, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Updated profile %s: %d files, %d variables.\n", p.Name, len(p.Files), len(p.Vars))
+		fmt.Printf("Updated profile %s: %s, %s.\n", p.Name, count(len(p.Files), "file"), count(len(p.Vars), "variable"))
 		return nil
 	case "capture":
 		from := fs.String("from", "", "the environment to copy from")
@@ -164,7 +164,7 @@ func ctlProfile(ctx context.Context, c *api.Client, args []string) error {
 		for _, p := range res.Skipped {
 			fmt.Printf("  skipped  %s\n", p)
 		}
-		fmt.Printf("Profile %s: %d files, %d variables.\n", res.Profile.Name, len(res.Profile.Files), len(res.Profile.Vars))
+		fmt.Printf("Profile %s: %s, %s.\n", res.Profile.Name, count(len(res.Profile.Files), "file"), count(len(res.Profile.Vars), "variable"))
 		return nil
 	case "delete":
 		yes := fs.Bool("yes", false, "confirm")
@@ -293,4 +293,11 @@ func envVars(ctx context.Context, c *api.Client, cmd string, args []string) erro
 		fmt.Println("They reach the sessions and commands started from now on.")
 	}
 	return nil
+}
+
+func count(n int, what string) string {
+	if n == 1 {
+		return "1 " + what
+	}
+	return fmt.Sprintf("%d %ss", n, what)
 }
